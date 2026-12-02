@@ -337,6 +337,15 @@ cad_committed = {"id": "63327307681", "properties": {
 res, ext_ca2, _, _ = reconcile(cad_committed)
 check("CAD committed -> #CEN extOrderId", res == "created" and ext_ca2 == "#CEN63327307681")
 
+# Empty-deal guard: a reserving deal with 0 line items -> skip + alert, never an empty order.
+_slack.clear()
+hsf_empty, p17_empty = FakeHS([]), FakeP17(None)
+res_e, ext_e = hold_sync.reconcile_deal(deal_with(COMMITTED, False), hs=hsf_empty, p17w=p17_empty,
+                                        key_map=KEYS, dry_run=False, order_suffix="")
+check("empty deal -> noop_no_lines, no order created/updated",
+      res_e == "noop_no_lines" and not p17_empty.created and not p17_empty.updated)
+check("empty deal raises a Slack alert", len(_slack) == 1 and "NO line items" in _slack[0])
+
 # ---------------------------------------------------------------------------
 print("3c) closed-lost cancellation sweep (CLOSED_LOST_CANCEL_ENABLED)")
 hold_sync.CLOSED_LOST_CANCEL_ENABLED = True
