@@ -193,7 +193,7 @@ def _set_cf(custom_fields, name, value):
 def reconcile_deal(deal, *, hs, p17w, key_map, dry_run, order_suffix=""):
     """Returns (result, ext_order_id). result is one of: created / updated / unchanged /
     canceled / canceled_partial / blocked_inflight / would_create / would_update /
-    would_cancel / would_alert / noop / noop_released / nokey."""
+    would_cancel / would_alert / noop / noop_released / noop_no_lines / nokey."""
     action = classify(deal)
     deal_id = deal.get("id")
     if action == "noop":
@@ -210,6 +210,18 @@ def reconcile_deal(deal, *, hs, p17w, key_map, dry_run, order_suffix=""):
 
     if action in _RESERVING:
         line_items = hs.get_line_items(deal_id)
+        # Empty-deal guard: never create (or wipe) an order from a deal with no line items.
+        # A deal whose products live only on an invoice/quote (not associated to the deal)
+        # reads as 0 line items here and would otherwise produce an empty $0 Pipe17 order.
+        # Skip and alert Ops instead; this also protects an existing order from a transient
+        # empty read (we leave it untouched rather than zeroing its lines).
+        if not line_items:
+            log.warning("Deal %s: %s stage with 0 line items — skipping (an order would be empty).",
+                        deal_id, action)
+            notify.slack(f":warning: Deal {deal_id} is at a {action} stage but has NO line items — "
+                         f"its Pipe17 order was NOT created/updated (it would be empty $0 order). "
+                         f"Add the line items to the deal (not just the invoice/quote), then it will sync.")
+            return "noop_no_lines", ext
         contact = hs.delivery_contact_of(deal_id)
         tags = desired_tags(action, transform_order.shipping_tags(line_items))
         note = _note_for(action)   # awaiting-payment / do-not-release note, or None on release
