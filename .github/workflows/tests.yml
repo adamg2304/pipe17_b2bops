@@ -40,4 +40,5 @@ jobs:
           python selftest_shipment_link.py
           python selftest_shipment_sync.py
           python selftest_backfill_shipment_ids.py
+          python selftest_cancel_stale_shipments.py
           python selftest_ops_status.py
