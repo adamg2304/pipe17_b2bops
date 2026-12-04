@@ -197,7 +197,7 @@ A = sr("A", "canceledRestock", ["line-7"], "2026-11-05T10:00:00Z", loc="8f1d0507
 B = sr("B", "sentToFulfillment", ["line-7"], "2026-11-06T10:05:00Z", num="#O1")
 at = FakeAT()
 run([A, B], at)
-check("A -> Replaced", at.by_sid("A")["fields"][F_STATUS] == "Replaced")
+check("A -> Cancelled (replaced)", at.by_sid("A")["fields"][F_STATUS] == "Cancelled")
 check("A Replaced By = B's row", at.by_sid("A")["fields"][F_REPLACED_BY] == [at.by_sid("B")["id"]])
 check("B Replaces = A's row", at.by_sid("B")["fields"][F_REPLACES] == [at.by_sid("A")["id"]])
 check("A not orphaned", at.by_sid("A")["fields"].get(F_ORPHANED) is False
@@ -209,7 +209,7 @@ run([A], at)
 check("before the reroute: A orphaned", at.by_sid("A")["fields"][F_ORPHANED] is True)
 run([A, B], at)
 check("after the reroute: A Replaced, Orphaned cleared",
-      at.by_sid("A")["fields"][F_STATUS] == "Replaced" and at.by_sid("A")["fields"][F_ORPHANED] is False)
+      at.by_sid("A")["fields"][F_STATUS] == "Cancelled" and at.by_sid("A")["fields"][F_ORPHANED] is False)
 
 # =========================================================================== 4. 1:many
 print("-- one-to-many split")
@@ -248,8 +248,8 @@ at = FakeAT()
 run([A3, B3, C3], at)
 check("C3 Replaces both canceled rows",
       sorted(at.by_sid("C3")["fields"][F_REPLACES]) == sorted([at.by_sid("A3")["id"], at.by_sid("B3")["id"]]))
-check("both canceled rows Replaced",
-      at.by_sid("A3")["fields"][F_STATUS] == "Replaced" and at.by_sid("B3")["fields"][F_STATUS] == "Replaced")
+check("both canceled rows Cancelled (replaced)",
+      at.by_sid("A3")["fields"][F_STATUS] == "Cancelled" and at.by_sid("B3")["fields"][F_STATUS] == "Cancelled")
 
 # =========================================================================== 6. forward-only + backorder
 print("-- forward-only status + backorder handling")
@@ -287,7 +287,7 @@ check("canceled rows are never created with a blank Status (LateShipment webhook
 at = FakeAT()
 run([A, B], at)
 created = [r for batch in at.upserts for r in batch if r[KEY] == "A"]
-check("replaced SR's new row is created as Replaced", created[0].get(F_STATUS) == "Replaced")
+check("replaced SR's new row is created as Cancelled", created[0].get(F_STATUS) == "Cancelled")
 at = FakeAT([{KEY: "Z", F_STATUS: "Completed"}])
 run([sr("Z", "canceled", ["line-1"], "2026-11-01T00:00:00Z", canceled="2026-11-02T00:00:00Z"),
      sr("Z2", "fulfilled", ["line-1"], "2026-11-02T00:05:00Z")], at)
@@ -359,6 +359,12 @@ check("untagged replacement on a tagged order still gets a row",
       {r["fields"][KEY] for r in main.at.rows.values()} == {"A", "B"})
 check("and is linked as the replacement",
       main.at.by_sid("A")["fields"][F_REPLACED_BY] == [main.at.by_sid("B")["id"]])
+
+# Replaced SRs read Cancelled; old rows labelled "Replaced" may move to Cancelled.
+check("legacy Replaced -> Cancelled is not a regression",
+      not ss.status_regresses("Replaced", "Cancelled"))
+check("Cancelled -> legacy Replaced is not a regression either (same rank)",
+      not ss.status_regresses("Cancelled", "Replaced"))
 
 print(f"\n{passed} passed, {failed} failed")
 raise SystemExit(1 if failed else 0)
