@@ -1,4 +1,6 @@
 """Airtable client: idempotent batched upsert + parent-order lookup."""
+import time
+
 import requests
 from config import AIRTABLE_API_KEY, AIRTABLE_BASE_ID
 
@@ -95,16 +97,23 @@ def find_records_by_values(table, field_name, field_id, values, chunk=40):
 
 
 def update_records(table, updates, typecast=True):
-    """PATCH many records, 10 per request. `updates` is [(record_id, fields)]."""
+    """PATCH many records, 10 per request. `updates` is [(record_id, fields)]. Paced under
+    Airtable's 5 requests/second per base; a 429 waits 30 s (Airtable's penalty) and
+    retries the same batch, up to 3 times."""
     url = f"{BASE}/{table}"
     out = []
     for i in range(0, len(updates), 10):
         batch = updates[i:i + 10]
         payload = {"records": [{"id": rid, "fields": f} for rid, f in batch],
                    "typecast": typecast, "returnFieldsByFieldId": True}
-        resp = requests.patch(url, headers=HEADERS, json=payload, timeout=30)
+        for attempt in range(4):
+            resp = requests.patch(url, headers=HEADERS, json=payload, timeout=30)
+            if resp.status_code != 429 or attempt == 3:
+                break
+            time.sleep(30)
         resp.raise_for_status()
         out.extend(resp.json().get("records", []))
+        time.sleep(0.25)
     return out
 
 

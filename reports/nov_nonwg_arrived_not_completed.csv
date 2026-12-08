@@ -1,0 +1,5 @@
+order,record_id,order_date,status,parent_order_status,delivery_team,white_glove_tag,shipment_statuses,why_not_completed
+#BE15558_REPL,recisqQMKylq2N31c,2026-11-05,Order Arrived,Order Arrived,Single Source (NorCal),N,"Arrived, Arrived",Delivery Team is Single Source (NorCal)
+#BE15558_REPL.A,recmE9pvneDMrzsux,2026-11-09,Order Arrived,Order Arrived,Single Source (NorCal),N,Arrived,Delivery Team is Single Source (NorCal)
+#CEN67797042490,rec02SOFuzXK1CfOS,2026-11-11,Order Arrived,Order Arrived,Office Move Pro Toronto,N,Arrived,Delivery Team is Office Move Pro Toronto
+#BE15446_REPL.1,recljMQMyNgCfDn3t,2026-11-18,Order Arrived,Order Arrived,Elevated Installations LLC,N,Arrived,Delivery Team is Elevated Installations LLC

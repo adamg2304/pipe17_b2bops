@@ -21,7 +21,7 @@ from config import (
     WRITEBACK_DEAL_ON_APPROVAL, HS_ADVANCE_DEAL_STAGE, HUBSPOT_TOKEN, HS_ORDERED_STAGE_ID,
     HS_ORDER_DETAILS_PROP, HS_DEAL_ID_CUSTOM_FIELD, PIPE17_ORDER_PREFIX_MAP,
     PACKING_LIST_STATUSES, F_LINE_ITEMS,
-    O_INVENTORY_STATE, O_EXCEPTION_FLAG,
+    O_INVENTORY_STATE, O_EXCEPTION_FLAG, O_PARENT_ORDER_STATUS, PARENT_STATUS_CANCELLED,
     INVENTORY_STATE_NAME, STATUS_FIELD_NAME, PIPE17_ORDER_ID_NAME,
     RECOVERY_DONE_STATUSES, INV_AWAITING, INV_PARTIALLY_OOS,
     SYNC_HS_DEALS_TABLE, SYNC_OPS_STATUS, OPS_STATUS_LOOKBACK_MINUTES,
@@ -423,8 +423,11 @@ def _reconcile_inventory_state(formula, label, dry_run):
     """Read Orders matching `formula` FROM Airtable, re-fetch each order + its SRs from
     Pipe17, recompute Inventory State + Exception Flag, and write the result. Idempotent;
     per-record errors are logged and never block. The UNSET case (still routing) writes
-    nothing. Never writes Status."""
-    records = at.list_records(ORDERS_TABLE, formula, field_ids=[O_ORDER_NUMBER])
+    nothing. Never writes Status. An order Airtable shows as cancelled (every shipment
+    Cancelled) is never flagged, even while Pipe17 keeps the order open waiting on stock:
+    that needs the order cancelled in Pipe17, which is logged instead."""
+    records = at.list_records(ORDERS_TABLE, formula,
+                              field_ids=[O_ORDER_NUMBER, O_PARENT_ORDER_STATUS])
     log.info("%s: %d candidate order rows", label, len(records))
     wrote = left = failed = 0
     for rec in records:
@@ -440,6 +443,14 @@ def _reconcile_inventory_state(formula, label, dry_run):
             fields = {}
             inventory_state.apply_to_fields(fields, order, srs, O_INVENTORY_STATE, O_EXCEPTION_FLAG)
             if not fields:   # UNSET -> leave the row's fields as they are
+                left += 1
+                continue
+            parent = (rec.get("fields") or {}).get(O_PARENT_ORDER_STATUS)
+            if parent == PARENT_STATUS_CANCELLED and fields.get(O_INVENTORY_STATE) in \
+                    inventory_state.FLAGGED_STATES:
+                log.warning("%s %s: cancelled in Airtable but Pipe17 order %s/%s is still open "
+                            "— not flagged; cancel it in Pipe17", label, num,
+                            order.get("status"), order.get("routingStatus"))
                 left += 1
                 continue
             if dry_run:

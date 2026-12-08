@@ -45,7 +45,8 @@ unchanged data writes nothing. Rules:
 **Replacement sweep.** For each canceled SR (`canceled` / `canceledRestock`) the sweep
 looks up its line `uniqueId`s on the order's live SRs created after it. Line IDs survive a
 cancel-and-reroute, so this finds the replacement(s): a split gives several, and a chain
-(canceled twice) resolves to the newest live SR. The canceled row gets Status **Replaced**,
+(canceled twice) resolves to the newest live SR. The canceled row gets Status **Cancelled**
+(rows written before Dec 4 said **Replaced**; `migrate_replaced_status.py` moves them),
 **Replaced By** → the replacement row(s), and each replacement gets **Replaces** ← the
 canceled row(s) (field IDs `F_REPLACED_BY`, `F_REPLACES`, `F_ORPHANED` in config.py;
 both link fields must allow multiple records). Notes and Shipment Deficiency Detail (`REPLACEMENT_COPY_FIELDS`) are

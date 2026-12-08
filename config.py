@@ -111,7 +111,12 @@ SHIP_STATUS_PROCESSING = os.environ.get("SHIP_STATUS_PROCESSING", "Processing")
 # A live SR sitting on a virtual backorder location (not yet sent to fulfillment).
 SHIP_STATUS_BACKORDERED = os.environ.get("SHIP_STATUS_BACKORDERED", "Backordered")
 # Canceled SR whose lines moved to live replacement SR(s); set by the replacement sweep.
-SHIP_STATUS_REPLACED = os.environ.get("SHIP_STATUS_REPLACED", "Replaced")
+# Ops read these as plain cancellations, so the sweep writes "Cancelled" and the
+# Replaced By link shows where the items went. Rows written before Dec 4 carry the old
+# "Replaced" label (LEGACY_SHIP_STATUS_REPLACED) until migrate_replaced_status.py moves
+# them; the sync treats both as the same settled state.
+SHIP_STATUS_REPLACED = os.environ.get("SHIP_STATUS_REPLACED", "Cancelled")
+LEGACY_SHIP_STATUS_REPLACED = "Replaced"
 SHIP_STATUS_CANCELLED = os.environ.get("SHIP_STATUS_CANCELLED", "Cancelled")
 STATUS_MAP = {
     "draft": None,
@@ -150,6 +155,7 @@ SHIP_STATUS_RANK = {
     "Arrived": 6,
     "Cancelled": 7,
     SHIP_STATUS_REPLACED: 7,
+    LEGACY_SHIP_STATUS_REPLACED: 7,
 }
 # Packing lists are generated only for shipments in these Pipe17 statuses (BLK-1/3):
 # a shipment must be handed to the warehouse before its pick list is real.
@@ -249,6 +255,14 @@ ROUTING_EXCLUDED = os.environ.get("ROUTING_EXCLUDED", "excluded")
 # don't flag it, and clear any prior flag. Makes the sticky eRouteOutOfStock safe.
 INACTIVE_ORDER_STATUSES = tuple(
     s for s in os.environ.get("INACTIVE_ORDER_STATUSES", "archived,canceled").split(",") if s)
+# A Pipe17 order in one of these statuses has shipped everything: Fully In Stock, note
+# cleared, even while the sticky eRouteOutOfStock exception is still on it.
+# Parent Order Status is a base formula (read-only). The inventory recovery pass reads it
+# only to leave orders Airtable shows as cancelled alone.
+O_PARENT_ORDER_STATUS = os.environ.get("O_PARENT_ORDER_STATUS", "fldARrGd8D5ONntQd")
+PARENT_STATUS_CANCELLED = "Order Cancelled"
+DONE_ORDER_STATUSES = tuple(
+    s for s in os.environ.get("DONE_ORDER_STATUSES", "fulfilled").split(",") if s)
 # Recovery pass scopes OUT done orders so its Airtable query stays bounded. The base's
 # done value is "Completed" (the task said "Complete"; the field's actual option is
 # "Completed").

@@ -101,6 +101,66 @@ iv.apply_to_fields(f_bad, order(ext="#bad", lines=[]), [], O_INVENTORY_STATE, O_
 check("empty-line OOS order still a valid option (no junk option)",
       f_bad.get(O_INVENTORY_STATE) in (INV_AWAITING, None))
 
+# --- Dec 8 drift cases: state and Exception Flag must always be written together ---
+def srs(status, lines):
+    return {"status": status, "lineItems": lines}
+
+# Sticky eRouteOutOfStock on a fulfilled order (#BE15659_REPL) -> Fully In Stock, cleared.
+o8 = order(ext="#BE15659_REPL", status="fulfilled", routing="acknowledged",
+           lines=[line("L1", "SKU8", 2)])
+check("fulfilled + sticky exception -> Fully In Stock, note cleared",
+      iv.compute(o8, [srs("fulfilled", [line("L1", "SKU8", 2)])])
+      == Result(True, INV_FULLY_IN_STOCK, None))
+
+# Sticky exception, routing acknowledged, every line on a live SR -> Fully In Stock.
+o9 = order(ext="#BE15641", status="sentToFulfillment", routing="acknowledged",
+           lines=[line("L1", "SKU9", 3)])
+check("acknowledged + sticky exception + fully routed -> Fully In Stock",
+      iv.compute(o9, [srs("sentToFulfillment", [line("L1", "SKU9", 3)])])
+      == Result(True, INV_FULLY_IN_STOCK, None))
+
+# Canceled SRs route nothing. Every SR canceled, order still pendingInventory in Pipe17
+# (#BE66666930578): Awaiting Inventory WITH the note, never a flagged state with no note.
+o10 = order(ext="#BE66666930578", exceptions=(), lines=[line("L1", "SKU10", 4)])
+r10 = iv.compute(o10, [srs("canceledRestock", [line("L1", "SKU10", 4)]),
+                       srs("canceled", [line("L1", "SKU10", 4)])])
+check("all SRs canceled + pendingInventory -> Awaiting Inventory with the note",
+      r10 == Result(True, INV_AWAITING, "OOS: SKU10 x4 short (0/4 routed)"))
+
+# A canceled SR next to a live one: only the live units count.
+o11 = order(ext="#mix", lines=[line("L1", "SKU11", 10)])
+r11 = iv.compute(o11, [srs("canceledRestock", [line("L1", "SKU11", 10)]),
+                       srs("sentToFulfillment", [line("L1", "SKU11", 6)])])
+check("canceled SR ignored, live SR counted -> Partially Out of Stock",
+      r11 == Result(True, INV_PARTIALLY_OOS, "OOS: SKU11 x4 short (6/10 routed)"))
+
+# Canceled order-line units are not owed.
+o12 = order(ext="#netcancel", lines=[dict(line("L1", "SKU12", 5), canceled=2)])
+check("canceled order-line units are netted out -> Fully In Stock",
+      iv.compute(o12, [srs("fulfilled", [line("L1", "SKU12", 3)])])
+      == Result(True, INV_FULLY_IN_STOCK, None))
+
+# The invariant across every fixture above: flagged state <=> non-empty note.
+cases = [(o1, s1), (o3, s3), (o4, []), (o5, [sr([line("L1", "SKU5", 5)])]), (o8, []),
+         (o9, []), (o10, []), (o11, []), (o12, []),
+         (order(ext="#oosnoshort", status="sentToFulfillment", routing="acknowledged",
+                lines=[line("L1", "S", 1)]), [sr([line("L1", "S", 1)])])]
+ok = True
+for o, ss in cases:
+    r = iv.compute(o, ss)
+    if r.write and ((r.state in iv.FLAGGED_STATES) != bool(r.note)):
+        ok = False
+        print("    invariant broken:", o["extOrderId"], r)
+check("invariant: a flagged state is written only with its OOS note, and vice versa", ok)
+
+# apply_to_fields refuses a flagged state with no note even if compute() ever returned one.
+_real = iv.compute
+iv.compute = lambda o, s: Result(True, INV_PARTIALLY_OOS, None)
+f_guard = {}
+iv.apply_to_fields(f_guard, o1, s1, O_INVENTORY_STATE, O_EXCEPTION_FLAG)
+iv.compute = _real
+check("apply_to_fields never writes a flagged state without a note", f_guard == {})
+
 # --- Recovery engine: a flagged order whose SRs now cover ordered -> Fully In Stock ---
 import main
 
@@ -136,6 +196,18 @@ check("recovery clears to Fully In Stock, note cleared",
       upd.get(O_INVENTORY_STATE) == INV_FULLY_IN_STOCK and upd.get(O_EXCEPTION_FLAG) is None)
 check("recovery formula scopes to flagged + not-done",
       "Awaiting Inventory" in fake_at.last_formula and "Completed" in fake_at.last_formula)
+
+# Cancelled in Airtable, still pendingInventory in Pipe17 -> recovery leaves it alone.
+open_in_p17 = order(ext="#BE66666930578", exceptions=(), lines=[line("L1", "SKU", 2)])
+cancelled_at = FakeAT([{"id": "recC", "fields": {main.O_ORDER_NUMBER: "#BE66666930578",
+                                                 main.O_PARENT_ORDER_STATUS: "Order Cancelled"}}])
+main.at = cancelled_at
+main.p17 = FakeP17(open_in_p17, [{"status": "canceledRestock", "lineItems": [line("L1", "SKU", 2)]}])
+w_c, l_c, _ = main.recovery_pass(False)
+check("recovery never flags an order Airtable shows as cancelled",
+      w_c == 0 and l_c == 1 and cancelled_at.updates == [])
+main.at = fake_at
+main.p17 = FakeP17(recovered, full_srs)
 
 # idempotency: run again, same write (value unchanged)
 fake_at.updates.clear()
