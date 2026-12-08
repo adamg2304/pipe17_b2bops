@@ -255,6 +255,14 @@ ROUTING_EXCLUDED = os.environ.get("ROUTING_EXCLUDED", "excluded")
 # don't flag it, and clear any prior flag. Makes the sticky eRouteOutOfStock safe.
 INACTIVE_ORDER_STATUSES = tuple(
     s for s in os.environ.get("INACTIVE_ORDER_STATUSES", "archived,canceled").split(",") if s)
+# A Pipe17 order in one of these statuses has shipped everything: Fully In Stock, note
+# cleared, even while the sticky eRouteOutOfStock exception is still on it.
+# Parent Order Status is a base formula (read-only). The inventory recovery pass reads it
+# only to leave orders Airtable shows as cancelled alone.
+O_PARENT_ORDER_STATUS = os.environ.get("O_PARENT_ORDER_STATUS", "fldARrGd8D5ONntQd")
+PARENT_STATUS_CANCELLED = "Order Cancelled"
+DONE_ORDER_STATUSES = tuple(
+    s for s in os.environ.get("DONE_ORDER_STATUSES", "fulfilled").split(",") if s)
 # Recovery pass scopes OUT done orders so its Airtable query stays bounded. The base's
 # done value is "Completed" (the task said "Complete"; the field's actual option is
 # "Completed").

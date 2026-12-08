@@ -4,22 +4,34 @@ Pure functions. The sync passes in the Pipe17 order object and its shipping requ
 (SRs); nothing here touches the network, so the selftest can stub both.
 
 Signal precedence (from real data — read carefully):
-  - `exceptions` is STICKY: eRouteOutOfStock lingers on archived/excluded/dead orders,
-    so we never key state off the exception alone.
+  - `exceptions` is STICKY: eRouteOutOfStock lingers on orders long after they routed,
+    shipped or were fulfilled (38 of the 43 stale rows on Dec 8 still carried it), so
+    the exception alone never flags an order. It only counts while a line is still short.
   - order.dispositions can be STALE; the SRs are ground truth for what routed. We compute
-    `routed` from SR line quantities, never from order.dispositions.
+    `routed` from LIVE SR line quantities, never from order.dispositions. A canceled SR
+    (canceled / canceledRestock / returned) routed nothing: counting it made fully
+    cancelled orders look fully routed while the state still read "Partially Out of Stock".
   - An SR existing (even in reviewRequired) means those units are committed, i.e. routed.
 
 Per order:
   1. ACTIVE GUARD — status in INACTIVE_ORDER_STATUSES or routingStatus == excluded -> the
-     order is not awaiting inventory; CLEAR any prior state + note.
-  2. oos_active = active AND (OOS_EXCEPTION in exceptions OR routingStatus == pendingInventory).
-  3. ordered = sum of shippable order-line qty; routed = sum of all SR-line qty.
-  4. State on ORDER-LEVEL totals:
-       oos_active and routed == 0        -> Awaiting Inventory
-       oos_active and routed > 0         -> Partially Out of Stock
-       not oos_active and routed==ordered-> Fully In Stock (note cleared)
-       not oos_active and routed<ordered -> UNSET (still routing; assert nothing)
+     order is not awaiting inventory; CLEAR both state and note.
+  2. DONE — status in DONE_ORDER_STATUSES (fulfilled): everything shipped -> Fully In
+     Stock, note cleared, whatever the sticky exception says.
+  3. ordered = shippable order-line qty net of canceled units; routed = live SR-line qty.
+     short lines = ordered lines with routed < ordered (the note).
+  4. State:
+       no short lines (ordered > 0)              -> Fully In Stock (note cleared)
+       short lines and an OOS signal             -> Awaiting Inventory (routed == 0) or
+          (eRouteOutOfStock or pendingInventory)    Partially Out of Stock, note = the lines
+       short lines, no OOS signal                -> UNSET (still routing; assert nothing)
+       nothing shippable ordered                 -> UNSET
+
+INVARIANT: Inventory State and Exception Flag are always written together. A flagged
+state (Partially Out of Stock / Awaiting Inventory) is only ever written with a non-empty
+"OOS: ..." note, and Fully In Stock or a cleared state always clears the note. The
+Parent Order Status formula trusts the state only when the note says OOS, so the two
+must never drift apart.
 
 compute() returns a Result:
   write == False  -> leave both fields untouched (the UNSET case).
@@ -31,7 +43,9 @@ import logging
 from config import (
     INV_FULLY_IN_STOCK, INV_PARTIALLY_OOS, INV_AWAITING, INVENTORY_STATE_OPTIONS,
     OOS_EXCEPTION, ROUTING_PENDING_INVENTORY, ROUTING_EXCLUDED, INACTIVE_ORDER_STATUSES,
+    DONE_ORDER_STATUSES, SR_CANCELED_STATUSES,
 )
+FLAGGED_STATES = (INV_PARTIALLY_OOS, INV_AWAITING)
 
 log = logging.getLogger("pipe17-airtable")
 
@@ -83,15 +97,24 @@ def oos_active(order):
 
 
 def _ordered_lines(order):
-    """Shippable order lines as [(uniqueId, sku, ordered_qty)]. Service lines
-    (requiresShipping is False, e.g. White Glove) are excluded, matching SR contents."""
+    """Shippable order lines as [(uniqueId, sku, ordered_qty)], net of canceled units.
+    Service lines (requiresShipping is False, e.g. White Glove or a bundle parent) are
+    excluded, matching SR contents. Lines with nothing left to ship are dropped."""
     out = []
     for li in order.get("lineItems") or []:
         if li.get("requiresShipping") is False:
             continue
         qty = _num(li.get("quantity") if li.get("quantity") is not None else li.get("ordered"))
+        qty -= _num(li.get("canceled"))
+        if qty <= 0:
+            continue
         out.append((li.get("uniqueId"), li.get("sku"), qty))
     return out
+
+
+def live_shipments(shipments):
+    """SRs that still route units. A canceled SR routed nothing."""
+    return [s for s in shipments or [] if (s.get("status") or "") not in SR_CANCELED_STATUSES]
 
 
 def _routed_maps(shipments):
@@ -124,22 +147,24 @@ def _note(ordered_lines, by_uid, by_sku):
 
 
 def compute(order, shipments):
-    """-> Result. See module docstring for the precedence rules."""
+    """-> Result. See module docstring for the precedence rules and the invariant."""
     if not is_active(order):
         return Result(True, state=None, note=None)   # active guard: clear both
+    if (order.get("status") or "").strip() in DONE_ORDER_STATUSES:
+        return Result(True, state=INV_FULLY_IN_STOCK, note=None)   # shipped: nothing short
 
     ordered_lines = _ordered_lines(order)
-    ordered_total = sum(q for _, _, q in ordered_lines)
-    routed_total, by_uid, by_sku = _routed_maps(shipments)
+    if not ordered_lines:
+        return UNSET   # nothing shippable to judge
+    routed_total, by_uid, by_sku = _routed_maps(live_shipments(shipments))
+    note = _note(ordered_lines, by_uid, by_sku)
 
+    if not note:
+        return Result(True, state=INV_FULLY_IN_STOCK, note=None)   # every line covered
     if oos_active(order):
         state = INV_AWAITING if routed_total == 0 else INV_PARTIALLY_OOS
-        return Result(True, state=state, note=_note(ordered_lines, by_uid, by_sku))
-
-    if ordered_total > 0 and routed_total >= ordered_total:
-        return Result(True, state=INV_FULLY_IN_STOCK, note=None)   # fully routed, clear note
-
-    return UNSET   # not OOS but not fully routed -> still routing, assert nothing
+        return Result(True, state=state, note=note)
+    return UNSET   # short but no OOS signal -> still routing, assert nothing
 
 
 def apply_to_fields(fields, order, shipments, state_field, note_field):
@@ -151,6 +176,11 @@ def apply_to_fields(fields, order, shipments, state_field, note_field):
         return fields
     if res.state is not None and res.state not in INVENTORY_STATE_OPTIONS:
         log.warning("Order %s: computed Inventory State %r is not an existing option — skipping",
+                    order.get("extOrderId"), res.state)
+        return fields
+    if res.state in FLAGGED_STATES and not res.note:
+        # Never write a flagged state without its note (the drift this module prevents).
+        log.warning("Order %s: flagged state %r with no OOS note — not written",
                     order.get("extOrderId"), res.state)
         return fields
     fields[state_field] = res.state   # None clears the single-select

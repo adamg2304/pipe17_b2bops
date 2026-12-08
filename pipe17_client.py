@@ -111,6 +111,23 @@ def get_order_by_ext_id(ext_order_id):
     return orders[0] if orders else None
 
 
+def get_order(order_id):
+    """One order by Pipe17 orderId (the Orders table's Pipe17 Order ID), or None."""
+    if not order_id:
+        return None
+    data = _get(PIPE17_ORDERS_PATH, params={"orderId": order_id, "count": 1, "keys": "*"})
+    orders = data.get("orders", [])
+    return orders[0] if orders else None
+
+
+def get_shipments_by_order_id(order_id):
+    """Every shipping request for one order, by Pipe17 orderId."""
+    if not order_id:
+        return []
+    data = _get(PIPE17_SHIPMENTS_PATH, params={"orderId": order_id, "count": 100, "keys": "*"})
+    return data.get("shipments", []) or []
+
+
 def get_order_shipments(ext_order_id):
     """Every shipping request for one order (by external id). Low volume, so fetching per
     order is fine. Used to compute routed-vs-ordered for Inventory State."""
