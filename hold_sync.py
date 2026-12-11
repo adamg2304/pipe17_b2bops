@@ -53,11 +53,28 @@ from config import (
     HOLD_RFO_SLACK_ALERT,
     CLOSED_LOST_CANCEL_ENABLED, CANCEL_INFLIGHT_BLOCK_STATUSES, HS_CANCEL_RESULT_PROP,
     PIPE17_CANCELED_STATUS, PIPE17_ORDER_PREFIX_MAP,
+    HS_APP_BASE, HS_PORTAL_ID, PIPE17_APP_BASE, PIPE17_APP_ORG, PIPE17_ORDER_URL_TMPL,
 )
 
 log = logging.getLogger("hubspot-pipe17")
 
 _DEBUG = os.environ.get("HOLD_SYNC_DEBUG", "false").lower() == "true"
+
+
+def _rfo_alert(deal_id, ext, rep_name):
+    """Slack alert when a deal ENTERS Ready for Ops (confirmed). Fires once per RFO entry —
+    the held/awaiting -> confirmed flip and a deal created straight at RFO — and never for
+    inventory holds. Carries the AE (rep) name and deep links to the HubSpot deal and the
+    Pipe17 order, so Ops can review and release its shipping requests."""
+    if not HOLD_RFO_SLACK_ALERT:
+        return
+    deal_link = f"{HS_APP_BASE}/contacts/{HS_PORTAL_ID}/record/0-3/{deal_id}"
+    order_link = PIPE17_ORDER_URL_TMPL.format(
+        base=PIPE17_APP_BASE, org=PIPE17_APP_ORG, num=(ext or "").lstrip("#"))
+    notify.slack(
+        f":inbox_tray: *Ready for Ops* — deal {deal_id} (AE: {rep_name or 'unassigned'}).\n"
+        f"Pipe17 order *{ext}* is ready to review and release its shipping requests.\n"
+        f"<{deal_link}|HubSpot deal> · <{order_link}|Pipe17 order>")
 
 _HOLD_STAGES = {str(s) for s in HS_HOLD_STAGE_IDS}
 _COMMITTED_STAGES = {str(s) for s in HS_COMMITTED_STAGE_IDS}
@@ -222,11 +239,17 @@ def reconcile_deal(deal, *, hs, p17w, key_map, dry_run, order_suffix=""):
                          f"its Pipe17 order was NOT created/updated (it would be empty $0 order). "
                          f"Add the line items to the deal (not just the invoice/quote), then it will sync.")
             return "noop_no_lines", ext
-        contact = hs.delivery_contact_of(deal_id)
+        # Contact: prefer the labelled delivery contact, else any associated contact, so the
+        # order always carries a customer. Rep (deal owner) name goes on every order.
+        contact = hs.delivery_contact_of(deal_id) or hs.any_contact_of(deal_id)
+        if not contact:
+            log.warning("Deal %s: no contact associated — Pipe17 order will have no customer. "
+                        "Associate at least one contact on the deal.", deal_id)
+        rep_name = hs.rep_name_of(deal)
         tags = desired_tags(action, transform_order.shipping_tags(line_items))
         note = _note_for(action)   # awaiting-payment / do-not-release note, or None on release
         body, _, _ = build_order(deal, line_items, contact, order_suffix,
-                                 status=PIPE17_RFF_STATUS, tags=tags, note=note)
+                                 status=PIPE17_RFF_STATUS, tags=tags, note=note, rep_name=rep_name)
         # Reportable hold flag as a custom field (held while reserving, released at RFO),
         # alongside hubspot_deal_id which build_order already set.
         cf_value = PIPE17_HOLD_CF_RELEASED if action == "confirmed" else PIPE17_HOLD_CF_HELD
@@ -241,6 +264,9 @@ def reconcile_deal(deal, *, hs, p17w, key_map, dry_run, order_suffix=""):
             order = p17w.create_order(body, api_key)
             hs.set_pipe17_order_id(deal_id, str(p17w.order_id_of(order) or ext))
             log.info("%s: created Pipe17 order %s for deal %s", action, ext, deal_id)
+            # Deal created straight at Ready for Ops (no prior hold) — alert Ops.
+            if action == "confirmed":
+                _rfo_alert(deal_id, ext, rep_name)
             return "created", ext
 
         # Dedupe: an order already exists for this deal — reconcile it in place, never
@@ -295,9 +321,8 @@ def reconcile_deal(deal, *, hs, p17w, key_map, dry_run, order_suffix=""):
         hs.set_pipe17_order_id(deal_id, str(oid))
         # Sales-Ops alert on the held/awaiting -> Ready for Ops flip (an order that WAS a
         # hold and is now confirmed), so they review and release its shipping requests.
-        if action == "confirmed" and was_held and HOLD_RFO_SLACK_ALERT:
-            notify.slack(f":inbox_tray: Held order *{ext}* (deal {deal_id}) is now "
-                         f"*Ready for Ops* — review and release its shipping requests.")
+        if action == "confirmed" and was_held:
+            _rfo_alert(deal_id, ext, rep_name)
         log.info("%s: updated Pipe17 order %s for deal %s", action, ext, deal_id)
         return "updated", ext
 

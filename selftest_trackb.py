@@ -88,6 +88,16 @@ _, cur_ca, ext_ca = build_order(deal_ca, LINE_ITEMS, None)
 check("currency CAD", cur_ca == "CAD")
 check("extOrderId = #CEN<dealId>", ext_ca == "#CEN63327307681")
 
+print("1c) sales rep (deal owner) custom field on the order")
+rbody, _, _ = build_order(DEAL_USD, [CHAIR], CONTACT, rep_name="Jordan Lee")
+check("sales_rep custom field present",
+      {"name": "sales_rep", "value": "Jordan Lee"} in rbody["customFields"])
+check("hubspot_deal_id still present alongside rep",
+      {"name": "hubspot_deal_id", "value": "64737059217"} in rbody["customFields"])
+norep, _, _ = build_order(DEAL_USD, [CHAIR], CONTACT)
+check("no sales_rep field when rep_name omitted",
+      all(cf["name"] != "sales_rep" for cf in norep["customFields"]))
+
 # ---------------------------------------------------------------------------
 print("3) inventory hold V2 (offline; Pipe17/HubSpot stubbed)")
 import hold_sync
@@ -141,6 +151,8 @@ class FakeHS:
     def __init__(self, lines): self.lines = lines; self.set_calls = []; self.deal_updates = []
     def get_line_items(self, did): return self.lines
     def delivery_contact_of(self, did): return None
+    def any_contact_of(self, did): return {"firstName": "Any", "lastName": "Contact", "email": "a@x.com"}
+    def rep_name_of(self, deal): return "Test Rep"
     def set_pipe17_order_id(self, did, oid): self.set_calls.append((did, oid))
     def update_deal(self, did, props): self.deal_updates.append((did, props))
 
@@ -167,6 +179,7 @@ def reconcile(deal, existing=None, dry_run=False, shipments=None, deal_orders=No
     return res, ext, hsf, p17
 
 # CREATE a hold: no existing order
+_slack.clear()
 res, ext, hsf, p17 = reconcile(deal_with(HOLD_STAGE, True))
 check("hold create -> created", res == "created")
 check("hold create extOrderId #BE<id>", ext == "#BE900001")
@@ -179,16 +192,24 @@ check("hold create carries reportable inventory_hold=true custom field",
       not PIPE17_HOLD_CF_NAME or _cf(p17.created[0], PIPE17_HOLD_CF_NAME) == PIPE17_HOLD_CF_HELD)
 check("hold create keeps hubspot_deal_id custom field",
       _cf(p17.created[0], "hubspot_deal_id") == "900001")
+check("hold create carries sales_rep custom field (rep on every order)",
+      _cf(p17.created[0], "sales_rep") == "Test Rep")
+check("hold create has a customer from contact fallback",
+      p17.created[0].get("customer", {}).get("email") == "a@x.com")
 check("hold create writes pipe17_order_id back", hsf.set_calls == [("900001", "OID123")])
+check("hold create does NOT fire an RFO alert (holds never alert)", not _slack)
 res, *_ = reconcile(deal_with(HOLD_STAGE, True), dry_run=True)
 check("hold create DRY_RUN -> would_create (no write)", res == "would_create")
 
-# CONFIRMED create: no hold note, and inventory_hold=false
+# CONFIRMED create: no hold note, inventory_hold=false, and an RFO alert (deal straight to RFO).
+_slack.clear()
 res, _, _, p17 = reconcile(deal_with(HS_READY_FOR_OPS_STAGE_ID, False))
 check("confirmed create -> no hold note",
       PIPE17_HOLD_NOTE_FIELD not in p17.created[0] or not PIPE17_HOLD_NOTE)
 check("confirmed create -> inventory_hold=false custom field",
       not PIPE17_HOLD_CF_NAME or _cf(p17.created[0], PIPE17_HOLD_CF_NAME) == PIPE17_HOLD_CF_RELEASED)
+check("confirmed create (deal straight to RFO) fires an RFO alert",
+      len(_slack) == 1 and "Ready for Ops" in _slack[0])
 
 # UNCHANGED: existing order already matches the desired hold shape (already at RFF)
 EXISTING_HOLD = {"orderId": "O1",
@@ -231,8 +252,10 @@ check("confirmed clears the DO-NOT-RELEASE note",
       not PIPE17_HOLD_NOTE or upd_body.get(PIPE17_HOLD_NOTE_FIELD) == "")
 check("confirmed sets inventory_hold=false custom field",
       not PIPE17_HOLD_CF_NAME or _cf(upd_body, PIPE17_HOLD_CF_NAME) == PIPE17_HOLD_CF_RELEASED)
-check("held -> Ready for Ops fires a Sales-Ops Slack alert",
-      len(_slack) == 1 and "Ready for Ops" in _slack[0])
+check("held -> Ready for Ops fires an RFO alert with AE name + deal + order links",
+      len(_slack) == 1 and "Ready for Ops" in _slack[0]
+      and "Test Rep" in _slack[0] and "record/0-3/900001" in _slack[0]
+      and "HubSpot deal" in _slack[0] and "Pipe17 order" in _slack[0])
 
 # A deal already at Ready for Ops (never held) does NOT alert
 _slack.clear()

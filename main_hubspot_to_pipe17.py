@@ -56,8 +56,10 @@ def main():
     for deal in deals:
         deal_id = deal.get("id")
         line_items = hs.get_line_items(deal_id)
-        contact = hs.delivery_contact_of(deal_id)
-        body, currency, ext_order_id = build_order(deal, line_items, contact, order_suffix)
+        contact = hs.delivery_contact_of(deal_id) or hs.any_contact_of(deal_id)
+        rep_name = hs.rep_name_of(deal)
+        body, currency, ext_order_id = build_order(deal, line_items, contact, order_suffix,
+                                                   rep_name=rep_name)
 
         api_key = CURRENCY_API_KEY_MAP.get(currency)
         if not api_key:

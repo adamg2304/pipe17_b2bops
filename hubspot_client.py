@@ -219,6 +219,29 @@ def delivery_contact_of(deal_id):
     return contact or None
 
 
+def any_contact_of(deal_id):
+    """First associated contact on the deal as {firstName,lastName,email,phone}, or None.
+    Fallback for orders whose deal has no 'End User - Delivery Contact' labelled contact, so
+    the Pipe17 order still carries a customer/contact."""
+    cid = first_associated_id(deal_id, "contacts")
+    if not cid:
+        return None
+    p = get_object_props("contacts", cid, ["firstname", "lastname", "email", "phone"])
+    contact = {"firstName": p.get("firstname"), "lastName": p.get("lastname"),
+               "email": p.get("email"), "phone": p.get("phone")}
+    contact = {k: v for k, v in contact.items() if v}
+    return contact or None
+
+
+def rep_name_of(deal):
+    """The deal owner's (sales rep's) display name 'First Last', or '' when no owner."""
+    owner_id = (deal.get("properties") or {}).get("hubspot_owner_id")
+    if not owner_id:
+        return ""
+    o = get_owner(owner_id) or {}
+    return " ".join(x for x in (o.get("firstName"), o.get("lastName")) if x).strip()
+
+
 def set_pipe17_order_id(deal_id, pipe17_order_id):
     body = {"properties": {HS_PIPE17_ORDER_ID_PROP: pipe17_order_id}}
     _request("PATCH", f"/crm/v3/objects/deals/{deal_id}", json=body)

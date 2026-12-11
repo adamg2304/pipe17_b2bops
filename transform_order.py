@@ -14,7 +14,7 @@ from config import (
     PIPE17_ORDER_PREFIX_MAP, SERVICE_SKUS,
     HS_CURRENCY_PROP, HS_SHIP_ADDR_PROPS, HS_TAX_TOTAL_PROP,
     ORDER_ROUTING_TAGS, ORDER_B2B_TAG, SHIPPING_TAG_MAP,
-    PIPE17_HOLD_NOTE_FIELD,
+    PIPE17_HOLD_NOTE_FIELD, PIPE17_REP_CF_NAME,
     SO_RETAIL_PRICING, PIPE17_ORDER_DISCOUNT_FIELD,
 )
 from pipe17_catalog import get_resolver
@@ -144,7 +144,7 @@ def _line_items(items, resolver):
 
 
 def build_order(deal, line_items, delivery_contact=None, order_suffix="", *,
-                status=None, tags=None, note=None):
+                status=None, tags=None, note=None, rep_name=None):
     """Returns (order_body, currency, ext_order_id).
 
     order_suffix is appended to the minted extOrderId (default empty). Used for
@@ -183,6 +183,10 @@ def build_order(deal, line_items, delivery_contact=None, order_suffix="", *,
         "lineItems": _line_items(line_items, resolver),
         "customFields": [{"name": "hubspot_deal_id", "value": str(deal.get("id"))}],
     }
+
+    # Sales rep (deal owner) on every order, so Ops/reporting always sees the AE.
+    if rep_name and PIPE17_REP_CF_NAME:
+        body["customFields"].append({"name": PIPE17_REP_CF_NAME, "value": rep_name})
 
     if resolver.collisions:
         log.warning("Channel SKU alias collisions on %s channel (alias set on >1 product): %s",
