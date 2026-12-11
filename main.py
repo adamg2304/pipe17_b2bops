@@ -311,6 +311,68 @@ def backfill_shipment_links(dry_run):
     return wrote, failed
 
 
+def _order_num_of_shipment(num):
+    """Order number for a shipment number: '#99535468.4' -> '#99535468'. A bare order
+    number (no '.N' suffix) is returned unchanged."""
+    base, dot, suffix = (num or "").rpartition(".")
+    return base if dot and suffix.isdigit() else (num or "")
+
+
+def backfill_packing_lists(dry_run):
+    """One-time, idempotent: every Pipe17-created Shipments row (Pipe17 Request Link set)
+    that has NO packing list gets one generated, attached, and its Shipment Details Link
+    published — so the whole table is even. Rows are grouped by order so each order's
+    shipping requests are fetched from Pipe17 once, then matched by SR id or (fallback)
+    shipment number. Canceled shipments are skipped (they ship nothing). Pre-Pipe17 rows
+    (no Pipe17 Request Link) are left alone. Safe to re-run: rows that already have a list
+    are filtered out."""
+    rows = at.list_records(SHIPMENTS_TABLE, "TRUE()",
+                           field_ids=[SHIPMENT_NUMBER_FIELD, SHIP_PACKING_LIST_ATTACH,
+                                      F_PIPE17_REQUEST_LINK, F_SHIP_REQUEST_ID])
+    records = [r for r in rows
+               if (r.get("fields") or {}).get(F_PIPE17_REQUEST_LINK)
+               and not (r.get("fields") or {}).get(SHIP_PACKING_LIST_ATTACH)]
+    by_order = {}
+    for rec in records:
+        num = (rec.get("fields") or {}).get(SHIPMENT_NUMBER_FIELD) or ""
+        by_order.setdefault(_order_num_of_shipment(num), []).append(rec)
+    log.info("Packing-list backfill: %d of %d rows have no list, across %d order(s)",
+             len(records), len(rows), len(by_order))
+    made = skipped = failed = 0
+    for order_num, recs in by_order.items():
+        try:
+            srs = p17.get_order_shipments(order_num) or []
+        except Exception:
+            log.exception("Packing-list backfill: could not read shipments for %s", order_num)
+            failed += len(recs)
+            continue
+        by_sid = {shipment_sync.sid_of(s): s for s in srs if shipment_sync.sid_of(s)}
+        by_num = {(s.get("extShipmentId") or "").lstrip("#"): s
+                  for s in srs if s.get("extShipmentId")}
+        for rec in recs:
+            f = rec.get("fields") or {}
+            num = f.get(SHIPMENT_NUMBER_FIELD)
+            shipment = by_sid.get(f.get(F_SHIP_REQUEST_ID)) or by_num.get((num or "").lstrip("#"))
+            if not shipment or shipment_gate.is_canceled(shipment):
+                skipped += 1
+                continue
+            if dry_run:
+                log.info("[DRY_RUN] would generate packing list for %s", num)
+                continue
+            try:
+                pdf = docs_render.render_pdf(docs_render.packing_list_html(shipment))
+                fname = "PackingList_%s.pdf" % (str(num or "shipment").lstrip("#"))
+                airtable_attach.attach_pdf(rec["id"], SHIP_PACKING_LIST_ATTACH, fname, pdf)
+                made += 1
+            except Exception:
+                log.exception("Packing-list backfill: generate failed for %s", num)
+                failed += 1
+                continue
+            _publish_packing_list_link(rec["id"], num, pdf)
+    log.info("Packing-list backfill done: made=%d skipped=%d failed=%d", made, skipped, failed)
+    return made, skipped, failed
+
+
 def _status_regresses(current, new):
     """Forward-only Status guard. Canonical copy lives in shipment_sync; kept here because
     parcel_tracking's selftest asserts parity with main._status_regresses."""
@@ -491,6 +553,13 @@ def main():
     if "--backfill-shipment-links" in sys.argv:
         log.info("Mode: Shipment Details Link backfill | DRY_RUN=%s", DRY_RUN)
         backfill_shipment_links(DRY_RUN)
+        return
+
+    # One-time packing-list backfill: generate a list for every shipment row that has none
+    # (idempotent); does nothing else.
+    if "--backfill-packing-lists" in sys.argv:
+        log.info("Mode: packing-list backfill | DRY_RUN=%s", DRY_RUN)
+        backfill_packing_lists(DRY_RUN)
         return
 
     # Single-order shipment sync + replacement sweep (honours DRY_RUN). For checking one
