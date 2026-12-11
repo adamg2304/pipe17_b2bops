@@ -43,7 +43,7 @@ import logging
 from config import (
     INV_FULLY_IN_STOCK, INV_PARTIALLY_OOS, INV_AWAITING, INVENTORY_STATE_OPTIONS,
     OOS_EXCEPTION, ROUTING_PENDING_INVENTORY, ROUTING_EXCLUDED, INACTIVE_ORDER_STATUSES,
-    DONE_ORDER_STATUSES, SR_CANCELED_STATUSES,
+    DONE_ORDER_STATUSES, SR_CANCELED_STATUSES, SERVICE_SKUS,
 )
 FLAGGED_STATES = (INV_PARTIALLY_OOS, INV_AWAITING)
 
@@ -98,11 +98,13 @@ def oos_active(order):
 
 def _ordered_lines(order):
     """Shippable order lines as [(uniqueId, sku, ordered_qty)], net of canceled units.
-    Service lines (requiresShipping is False, e.g. White Glove or a bundle parent) are
-    excluded, matching SR contents. Lines with nothing left to ship are dropped."""
+    Service lines are excluded, matching SR contents: requiresShipping is False (e.g. a
+    bundle parent), or the SKU is a known service SKU (White Glove Delivery, surcharges),
+    which some orders carry without the requiresShipping flag. Lines with nothing left
+    to ship are dropped."""
     out = []
     for li in order.get("lineItems") or []:
-        if li.get("requiresShipping") is False:
+        if li.get("requiresShipping") is False or (li.get("sku") or "").strip() in SERVICE_SKUS:
             continue
         qty = _num(li.get("quantity") if li.get("quantity") is not None else li.get("ordered"))
         qty -= _num(li.get("canceled"))

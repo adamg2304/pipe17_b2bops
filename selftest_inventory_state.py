@@ -197,6 +197,12 @@ check("recovery clears to Fully In Stock, note cleared",
 check("recovery formula scopes to flagged + not-done",
       "Awaiting Inventory" in fake_at.last_formula and "Completed" in fake_at.last_formula)
 
+# A service SKU without requiresShipping=False is not a shortage (#BE59273548347).
+wg = {"uniqueId": "L9", "sku": "White Glove Delivery", "quantity": 1}
+res = iv.compute(order(lines=[line("L1", "SKU", 2), wg]),
+                              [{"status": "sentToFulfillment", "lineItems": [line("L1", "SKU", 2)]}])
+check("service SKU line never counted as short", res == Result(True, "Fully In Stock", None))
+
 # Cancelled in Airtable, still pendingInventory in Pipe17 -> recovery leaves it alone.
 open_in_p17 = order(ext="#BE66666930578", exceptions=(), lines=[line("L1", "SKU", 2)])
 cancelled_at = FakeAT([{"id": "recC", "fields": {main.O_ORDER_NUMBER: "#BE66666930578",
