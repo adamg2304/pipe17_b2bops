@@ -279,6 +279,19 @@ f = ss.plan_sr_fields(BY_SID[D80E], {KEY: D80E, F_STATUS: "In Review"}, LOCS, ca
 check("canceled SR on an existing row: phase 1 writes no Status (sweep owns it)", F_STATUS not in f)
 f = ss.plan_sr_fields(BY_SID[D80E], None, LOCS, canceled_status="Cancelled")
 check("canceled SR on a NEW row: created with its final status", f.get(F_STATUS) == "Cancelled")
+
+print("-- order link: set on create, never clobber an Ops re-parent (manual split)")
+OL = ss.F_ORDER_LINK
+f = ss.plan_sr_fields(SENT, None, LOCS, order_row_id="recORDER")
+check("new row gets the Order link", f.get(OL) == ["recORDER"])
+# Existing row Ops moved to a split "<order> - Panels" record, plus a real status change:
+# the status update must still flow, but the Order link must NOT be re-parented.
+f = ss.plan_sr_fields(SENT, {KEY: "S", OL: ["recPANELS"], F_STATUS: "In Review"}, LOCS, order_row_id="recORDER")
+check("existing row: status update still flows (not missed)", f.get(F_STATUS) == "Processing")
+check("existing row: Ops-moved Order link preserved (no re-parent)", OL not in f)
+# Existing row with no link yet is backfilled.
+f = ss.plan_sr_fields(SENT, {KEY: "S", OL: [], F_STATUS: "In Review"}, LOCS, order_row_id="recORDER")
+check("existing row with empty link gets backfilled", f.get(OL) == ["recORDER"])
 at = FakeAT()
 run(SRS, at)
 created = [r for batch in at.upserts for r in batch if r[KEY] in (D80E, C357)]
