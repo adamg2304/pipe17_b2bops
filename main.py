@@ -20,7 +20,7 @@ from config import (
     F_PIPE17_REQUEST_LINK,
     WRITEBACK_DEAL_ON_APPROVAL, HS_ADVANCE_DEAL_STAGE, HUBSPOT_TOKEN, HS_ORDERED_STAGE_ID,
     HS_ORDER_DETAILS_PROP, HS_DEAL_ID_CUSTOM_FIELD, PIPE17_ORDER_PREFIX_MAP,
-    PACKING_LIST_STATUSES, F_LINE_ITEMS,
+    F_LINE_ITEMS,
     O_INVENTORY_STATE, O_EXCEPTION_FLAG, O_PARENT_ORDER_STATUS, PARENT_STATUS_CANCELLED,
     INVENTORY_STATE_NAME, STATUS_FIELD_NAME, PIPE17_ORDER_ID_NAME,
     RECOVERY_DONE_STATUSES, INV_AWAITING, INV_PARTIALLY_OOS,
@@ -193,42 +193,36 @@ def _writeback_deals(new_orders):
 
 
 def _generate_packing_lists(records, raw_by_sid, prior_line_items):
-    """Attach a packing list to each shipment that is SENT to fulfillment (BLK-1/3):
-    a shipment must be handed to the warehouse before its pick list is real, so a
-    shipment still in ready-for-fulfillment gets a row + status but no list yet.
+    """Attach a packing list to EVERY shipment row, whatever its status, so the set is
+    even: once a shipment reaches Airtable it has a packing list. Rows resolve to their
+    shipping request by SR id, falling back to shipment number so a row without a keyed
+    SR id still gets a list. A canceled shipment ships nothing (its lines moved to a
+    replacement) and is the one status skipped.
 
-    (Re)generation rule (BLK-4): generate when there is no list yet, or when the
-    shipment's Line Items changed on the same shipping request (a re-split/re-route
-    after the first sweep) — in that case the stale list is cleared then replaced,
-    so Airtable never drifts from what Pipe17 will actually ship. Unchanged shipments
-    that already have a list are skipped (idempotent). Errors are caught per-record
-    and never block the sync. Rows are matched to SRs by shipping request ID; the
-    Shipment Number is only used to name the file.
+    (Re)generation: generate when there is no list yet, or when the shipment's Line Items
+    changed on the same shipping request (a re-split/re-route) — the stale list is cleared
+    then replaced so Airtable never drifts from what Pipe17 will ship. Unchanged shipments
+    that already have a list are skipped (idempotent). Errors are caught per-record and
+    never block the sync.
     """
     made = cleared = linked = 0
+    # Index the order's shipping requests by shipment number too, so a row with no keyed
+    # SR id still resolves to its shipment.
+    raw_by_num = {(s.get("extShipmentId") or "").lstrip("#"): s
+                  for s in (raw_by_sid or {}).values() if s and s.get("extShipmentId")}
     for rec in records:
         f = rec.get("fields", {})
         sid = f.get(F_SHIP_REQUEST_ID)
         num = f.get(SHIPMENT_NUMBER_FIELD)
-        shipment = raw_by_sid.get(sid)
+        shipment = raw_by_sid.get(sid) or raw_by_num.get((num or "").lstrip("#"))
         if not shipment:
             continue
         has_pl = bool(f.get(SHIP_PACKING_LIST_ATTACH))
         has_link = bool(f.get(SHIP_DETAILS_LINK))
-        if shipment.get("status") not in PACKING_LIST_STATUSES:
-            # Not warehouse-bound -> no pick list. If the SR has dropped back to a pre-send
-            # status (canceled at the warehouse and re-submitted for review), the list on
-            # the row describes a shipment that no longer exists: clear it so Shipment
-            # Details only ever holds a list for an SR that is sent to fulfillment. A
-            # committed or canceled SR keeps its list as the record of what was sent.
-            if (has_pl and not shipment_gate.is_committed(shipment)
-                    and not shipment_gate.is_canceled(shipment)):
-                try:
-                    at.update_record(SHIPMENTS_TABLE, rec["id"],
-                                     {SHIP_PACKING_LIST_ATTACH: [], SHIP_DETAILS_LINK: None})
-                    cleared += 1
-                except Exception:
-                    log.exception("Clearing stale packing list failed for %s", num)
+        # Every shipment in Airtable gets a list regardless of status — we no longer skip
+        # pre-send shipments or ones already shipped (In-Transit / fulfilled). A canceled
+        # shipment is the one exception: it ships nothing.
+        if shipment_gate.is_canceled(shipment):
             continue
         changed = sid in prior_line_items and prior_line_items[sid] != f.get(F_LINE_ITEMS)
         if has_pl and not changed:

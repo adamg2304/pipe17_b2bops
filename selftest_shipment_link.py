@@ -65,9 +65,17 @@ check("backlog row: not re-attached", calls["attached"] == [])
 check("backlog row: existing bytes published", calls["uploaded"] == [b"EXISTING"])
 check("backlog row: link written", len(links_written()) == 1)
 
-# Backlog row whose SR is past sent (fulfilled): still gets its link.
+# Backlog row whose SR is past sent (fulfilled): now also gets its link (every shipment is even).
 reset(); gen({NUM: "#BE2b", FILE: ATT}, status="fulfilled")
-check("fulfilled backlog row: no link (only sent SRs are touched in-sync)", links_written() == [])
+check("fulfilled backlog row: link written (every shipment gets one)", len(links_written()) == 1)
+
+# New shipment still in review (pre-send): now gets a packing list too (status no longer gates).
+reset(); gen({NUM: "#BE2c", F_LINE_ITEMS: "1 x A"}, status="reviewRequired")
+check("new in-review SR: packing list attached (any status)", calls["attached"] == [b"RENDERED"])
+
+# Canceled shipment: skipped — it ships nothing.
+reset(); gen({NUM: "#BE2d", F_LINE_ITEMS: "1 x A"}, status="canceled")
+check("canceled SR: no packing list, no writes", not calls["attached"] and not calls["updates"])
 
 # File + link already present, contents unchanged: nothing happens.
 reset(); gen({NUM: "#BE3", F_LINE_ITEMS: "1 x A", FILE: ATT, LINK: "https://old"},
@@ -81,9 +89,9 @@ check("re-split: file and link cleared first",
       calls["updates"][0] == {FILE: [], LINK: None})
 check("re-split: new link written", len(links_written()) == 1)
 
-# SR back in review: stale file and link both cleared.
+# SR in review with a file + link already present: preserved (lists are kept for every status).
 reset(); gen({NUM: "#BE5", FILE: ATT, LINK: "https://old"}, status="reviewRequired")
-check("SR back in review: file and link cleared", calls["updates"] == [{FILE: [], LINK: None}])
+check("in-review row with file+link: left as-is (no clear)", not calls["updates"] and not calls["uploaded"])
 
 # No bucket configured: file still attached, no link write, no crash.
 reset(bucket=False); gen({NUM: "#BE6", F_LINE_ITEMS: "1 x A"})
