@@ -363,6 +363,9 @@ PIPE17_ORDER_PREFIX_MAP = {
     "CAD": os.environ.get("PIPE17_PREFIX_CA", "#CEN"),
 }
 HS_DELIVERY_CONTACT_LABEL = os.environ.get("HS_DELIVERY_CONTACT_LABEL", "End User - Delivery Contact")
+# Pipe17 order custom field that carries the sales rep (deal owner) name, so Ops/reporting
+# can see the AE on every order. Set to the exact Pipe17 meta-field name; "" disables it.
+PIPE17_REP_CF_NAME = os.environ.get("PIPE17_REP_CF_NAME", "sales_rep")
 
 # --- Deal write-back on Ops approval ----------------------------------------
 # When Track A first sees an order in readyForFulfillment (Ops clicked "Mark Ready
