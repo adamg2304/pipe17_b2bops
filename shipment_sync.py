@@ -127,7 +127,13 @@ def plan_sr_fields(sr, prior_fields, loc_names=None, order_row_id=None, canceled
     Replaced/Cancelled), so record-created automations (the LateShipment webhook) never
     see a canceled shipment with a blank status."""
     want = shipment_to_airtable(sr, location_map=loc_names or {})
-    if order_row_id:
+    # Order link is written only when the row is FIRST created (or when an existing row has
+    # no link yet, to backfill one). We never re-assert it on an existing row that already
+    # has a link, so an Ops manual re-parent — e.g. a shipment moved onto a split
+    # "<order> - Panels" record to push the arrived items — is preserved instead of being
+    # reverted on the next sync. All other fields (status, cancellations, line items,
+    # backorder, the replacement sweep) still diff and update normally.
+    if order_row_id and not (prior_fields or {}).get(F_ORDER_LINK):
         want[F_ORDER_LINK] = [order_row_id]
     if is_canceled(sr):
         want.pop(F_STATUS, None)
