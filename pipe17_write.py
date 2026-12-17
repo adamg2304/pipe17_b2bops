@@ -59,6 +59,12 @@ def create_order(order_body, api_key):
     return resp.get("order", resp)
 
 
+def list_orders(api_key, params):
+    """Thin GET /orders wrapper returning the raw paged response ({orders, pagination}).
+    Used by one-off backfills/sweeps that page the order list themselves."""
+    return _request("GET", PIPE17_ORDERS_PATH, api_key, params=params)
+
+
 def order_id_of(order):
     """The Pipe17 internal order id from a get/create response."""
     return order.get("orderId") or order.get("id") if order else None
