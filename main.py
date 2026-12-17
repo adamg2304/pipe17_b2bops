@@ -25,6 +25,7 @@ from config import (
     INVENTORY_STATE_NAME, STATUS_FIELD_NAME, PIPE17_ORDER_ID_NAME,
     RECOVERY_DONE_STATUSES, INV_AWAITING, INV_PARTIALLY_OOS,
     SYNC_HS_DEALS_TABLE, SYNC_OPS_STATUS, OPS_STATUS_LOOKBACK_MINUTES,
+    PIPE17_HOLD_TAG,
 )
 import pipe17_client as p17
 import airtable_client as at
@@ -356,6 +357,42 @@ def sync_order(ext_order_id, loc_names=None, dry_run=None):
     return report
 
 
+def _released_hold_orders(since, tag):
+    """Orders that carry `tag` but whose SRs do not.
+
+    A held order's SRs are created with the hold tag and WITHOUT the Airtable tag. On
+    release hold_sync adds the Airtable tag to the order only, and Pipe17 never re-tags
+    the SRs, so the SR-tag gate above skips every one of them (#BE60486768915). Two
+    cheap sources close the gap:
+      1. orders tagged `tag` updated in the window (the release itself bumps the order);
+      2. SRs still tagged with the hold tag updated in the window (later status changes
+         on a released order), kept only when their order carries `tag` (one order
+         lookup per order, cached).
+    Each source is best-effort: a failure is logged and never stops the run."""
+    found = set()
+    try:
+        for order in p17.iter_orders(since, tag=tag):
+            ext = order.get("extOrderId")
+            if ext:
+                found.add(ext)
+    except Exception:
+        log.exception("Tagged-order query failed (continuing without it)")
+    try:
+        cache = {}
+        for sr in p17.iter_shipping_requests(since, tag=PIPE17_HOLD_TAG):
+            ext = order_number_of(sr)
+            if not ext or ext in found or tag in (sr.get("tags") or []):
+                continue
+            if ext not in cache:
+                order = p17.get_order_by_ext_id(ext) or {}
+                cache[ext] = tag in (order.get("tags") or [])
+            if cache[ext]:
+                found.add(ext)
+    except Exception:
+        log.exception("Hold-tagged SR query failed (continuing without it)")
+    return found
+
+
 def sync_shipments(since, tag):
     """Shipments sync, keyed on the Pipe17 shipping request ID (shipmentId).
 
@@ -382,6 +419,12 @@ def sync_shipments(since, tag):
             orders.add(order_number_of(sr))
     log.info("Shipments: %d order(s) with tagged SRs updated in the window (%d SRs skipped: "
              "missing '%s' tag)", len(orders), skipped, tag)
+    if tag:
+        extra = _released_hold_orders(since, tag) - orders
+        if extra:
+            log.info("Shipments: %d more order(s) tagged '%s' whose SRs lack the tag "
+                     "(released holds)", len(extra), tag)
+        orders |= extra
     try:
         recheck = shipment_sync.recheck_orders(p17, at) - orders
         if recheck:

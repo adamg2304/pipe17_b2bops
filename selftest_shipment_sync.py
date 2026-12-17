@@ -346,6 +346,12 @@ class MainP17(FakeP17):
     def get_shipping_request(self, sid):
         return None
 
+    def iter_orders(self, since, tag=None, statuses=None):
+        return iter([])
+
+    def get_order_by_ext_id(self, ext):
+        return None
+
 
 class MainAT(FakeAT):
     def find_record_id(self, table, field, value):
@@ -372,6 +378,52 @@ check("untagged replacement on a tagged order still gets a row",
       {r["fields"][KEY] for r in main.at.rows.values()} == {"A", "B"})
 check("and is linked as the replacement",
       main.at.by_sid("A")["fields"][F_REPLACED_BY] == [main.at.by_sid("B")["id"]])
+
+print("-- main.sync_shipments: released hold (order tagged, SRs not) is synced")
+
+
+class HoldP17(FakeP17):
+    """#BE60486768915: SRs created on hold carry B2BInventoryHold, never Airtable; the
+    release tagged only the order."""
+    def __init__(self, srs, orders, window_orders=()):
+        super().__init__(srs)
+        self.orders, self.window_orders, self.lookups = orders, list(window_orders), []
+
+    def iter_shipping_requests(self, since, tag=None):
+        return iter([s for s in self.srs if not tag or tag in (s.get("tags") or [])])
+
+    def get_shipping_request(self, sid):
+        return None
+
+    def iter_orders(self, since, tag=None, statuses=None):
+        return iter([o for o in self.window_orders if tag in o["tags"]])
+
+    def get_order_by_ext_id(self, ext):
+        self.lookups.append(ext)
+        return self.orders.get(ext)
+
+
+H1 = dict(A, tags=["B2BInventoryHold", "Awaiting Payment"], extOrderId="#H1")
+H2 = dict(B, tags=["B2BInventoryHold"], extOrderId="#H1")
+released = {"#H1": {"extOrderId": "#H1", "tags": ["B2B", "Airtable", "B2BConfirmReview"]}}
+still_held = {"#H1": {"extOrderId": "#H1", "tags": ["B2B", "B2BInventoryHold"]}}
+
+main.p17, main.at = HoldP17([H1, H2], released), MainAT()
+totals = main.sync_shipments("2026-11-01T00:00:00Z", "Airtable")
+check("released hold: hold-tagged SRs on an Airtable order get rows",
+      {r["fields"][KEY] for r in main.at.rows.values()} == {"A", "B"})
+check("order tags looked up once per order", main.p17.lookups == ["#H1"])
+
+main.p17, main.at = HoldP17([H1, H2], still_held), MainAT()
+totals = main.sync_shipments("2026-11-01T00:00:00Z", "Airtable")
+check("still-held order (no Airtable tag) is not synced",
+      totals["orders"] == 0 and not main.at.rows)
+
+main.p17, main.at = HoldP17([H1, H2], {}, window_orders=[released["#H1"]]), MainAT()
+totals = main.sync_shipments("2026-11-01T00:00:00Z", "Airtable")
+check("order released in the window is synced from the order query alone",
+      {r["fields"][KEY] for r in main.at.rows.values()} == {"A", "B"}
+      and main.p17.lookups == [])
 
 # Replaced SRs read Cancelled; old rows labelled "Replaced" may move to Cancelled.
 check("legacy Replaced -> Cancelled is not a regression",
