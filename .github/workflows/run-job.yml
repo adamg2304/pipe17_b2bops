@@ -25,6 +25,10 @@ on:
         description: "Optional env override for THIS run only, comma-separated KEY=VALUE (e.g. DRY_RUN=false). Blank = the job's deployed env."
         type: string
         default: ""
+      task_timeout:
+        description: "Optional task timeout for THIS run only (e.g. 1800s for a wide backfill window). Blank = the job's deployed timeout."
+        type: string
+        default: ""
       wait:
         description: "Wait for the run to finish (surfaces pass/fail here)"
         type: boolean
@@ -58,10 +62,12 @@ jobs:
           ARGS: ${{ inputs.args }}
           ENVV: ${{ inputs.env }}
           WAIT: ${{ inputs.wait }}
+          TASK_TIMEOUT: ${{ inputs.task_timeout }}
         run: |
           EXTRA=()
           [ -n "$ARGS" ] && EXTRA+=("--args=$ARGS")
           [ -n "$ENVV" ] && EXTRA+=("--update-env-vars=$ENVV")
+          [ -n "$TASK_TIMEOUT" ] && EXTRA+=("--task-timeout=$TASK_TIMEOUT")
           [ "$WAIT" = "true" ] && EXTRA+=("--wait")
           gcloud run jobs execute "$JOB" \
             --project "$GCP_PROJECT" \
@@ -75,8 +81,8 @@ jobs:
           LOG_LINES: ${{ inputs.log_lines }}
         run: |
           case "$LOG_LINES" in ''|*[!0-9]*) LOG_LINES=60 ;; esac
-          echo "=== recent logs for $JOB (last $LOG_LINES lines, 20m) ==="
+          echo "=== recent logs for $JOB (last $LOG_LINES lines, 60m) ==="
           gcloud logging read \
             "resource.type=\"cloud_run_job\" AND resource.labels.job_name=\"$JOB\"" \
-            --project "$GCP_PROJECT" --limit "$LOG_LINES" --freshness=20m \
+            --project "$GCP_PROJECT" --limit "$LOG_LINES" --freshness=60m \
             --format='value(timestamp,severity,textPayload,jsonPayload.message)' --order=desc || true
