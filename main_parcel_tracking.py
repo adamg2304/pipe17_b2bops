@@ -1,10 +1,11 @@
 """Parcel shipment tracking sync (GCP Cloud Run Job).
 
-Pipe17 fulfillments -> Airtable shipments. For shipments that shipped via PARCEL (carrier
-in PARCEL_CARRIERS) and were picked up by Pipe17 directly, advance the Airtable shipment
-Status to In-Transit (forward-only) and write the parcel tracking number(s). LTL/freight
-shipments originate from Airtable work and carry no Pipe17 parcel fulfillment, so they are
-never touched. Update-only: this job never creates an Airtable shipment row. Honors DRY_RUN.
+Pipe17 fulfillments -> Airtable shipments. For shipments on orders that go to Airtable (the
+order carries the Airtable tag) that shipped via PARCEL (carrier in PARCEL_CARRIERS, UPS by
+default) and were reported by the 3PL integration (PARCEL_FULFILLMENT_INTEGRATIONS, Flexe by
+default), advance the Airtable shipment Status to In-Transit (forward-only) and write the
+parcel tracking number(s). Update-only: this job never creates an Airtable shipment row.
+Honors DRY_RUN.
 
 This restores the Skubana behavior Ops lost: a parcel shipment flips to In-Transit with its
 tracking as soon as the carrier label is created, instead of sitting at "Processing".
@@ -45,6 +46,15 @@ def _readable(fields):
     return {LABELS.get(k, k): v for k, v in fields.items()}
 
 
+def _tagged_orders(orders, tag):
+    """orderIds + extOrderIds of the given orders that carry `tag` now."""
+    ids = set()
+    for o in orders:
+        if o and tag in (o.get("tags") or []):
+            ids.update(x for x in (o.get("orderId"), o.get("extOrderId")) if x)
+    return ids
+
+
 def main():
     dry_run = DRY_RUN or ("--dry-run" in sys.argv)
     ext_order_id = _arg("--ext-order-id")
@@ -52,17 +62,23 @@ def main():
 
     if ext_order_id:
         fulfillments = p17.get_order_fulfillments(ext_order_id)
-        log.info("Parcel tracking: single order %s | %d fulfillment(s) | DRY_RUN=%s",
-                 ext_order_id, len(fulfillments), dry_run)
+        tagged = _tagged_orders([p17.get_order_by_ext_id(ext_order_id)], tag) if tag else set()
+        log.info("Parcel tracking: single order %s | %d fulfillment(s) | goes to Airtable=%s | DRY_RUN=%s",
+                 ext_order_id, len(fulfillments), bool(tagged) or not tag, dry_run)
     else:
         since = (dt.datetime.now(dt.timezone.utc)
                  - dt.timedelta(minutes=PARCEL_TRACKING_LOOKBACK_MINUTES)).isoformat()
-        fulfillments = list(p17.iter_fulfillments(since, tag=tag))
-        log.info("Parcel tracking: fulfillments updated since %s | %d read | tag=%s | DRY_RUN=%s",
-                 since, len(fulfillments), tag or "(all)", dry_run)
+        # Every fulfillment in the window, NOT filtered by its own tags: a fulfillment's tags
+        # are a snapshot, so one created before its order got the Airtable tag (inventory
+        # hold release) would be missed. Each shipment is judged by its ORDER instead. A new
+        # fulfillment updates its order, so the order lands in the same updatedSince window.
+        fulfillments = list(p17.iter_fulfillments(since))
+        tagged = _tagged_orders(p17.iter_orders(since, tag=tag), tag) if tag else set()
+        log.info("Parcel tracking: fulfillments updated since %s | %d read | %d %s order id(s) | DRY_RUN=%s",
+                 since, len(fulfillments), len(tagged), tag or "(any)", dry_run)
 
     counts, updates = parcel_tracking.reconcile(
-        fulfillments, p17, at, dry_run=dry_run, require_tag=tag, log=log)
+        fulfillments, p17, at, dry_run=dry_run, require_tag=tag, tagged_orders=tagged, log=log)
 
     for ext_ship, _rec_id, fields, g in updates:
         verb = "would update" if dry_run else "updated"

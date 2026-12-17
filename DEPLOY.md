@@ -168,52 +168,67 @@ gcloud scheduler jobs update http pipe17-hubspot-inventory-schedule \
 
 ## Parcel tracking job (pipe17-parcel-tracking)
 
-Reads Pipe17 **fulfillments** and, for shipments that shipped via **parcel** (carrier in
-`PARCEL_CARRIERS`) and were picked up by Pipe17 directly, advances the Airtable shipment
-**Status → In-Transit** (forward-only) and writes the **parcel tracking number(s)**. This
-restores the Skubana behavior: a parcel shipment flips to In-Transit with tracking as soon
-as the carrier label exists, instead of sitting at "Processing". Reads Pipe17, writes only
-the Airtable Shipments table; touches no orders, no HubSpot, no Track A/B.
+Reads Pipe17 **fulfillments** and, for parcel shipments on orders that go to Airtable,
+advances the Airtable shipment **Status → In-Transit** (forward-only) and writes the
+**parcel tracking number(s)** to `Parcel Tracking Number`. This restores the Skubana
+behavior: a parcel shipment flips to In-Transit with tracking as soon as the carrier label
+exists, instead of sitting at "Processing". Reads Pipe17, writes only the Airtable
+Shipments table; touches no orders, no HubSpot, no Track A/B.
 
-- **LTL / freight is never touched.** Those shipments originate from Airtable work and carry
-  no Pipe17 parcel fulfillment; the carrier allowlist (`PARCEL_CARRIERS`) is the guard. An
-  order tagged `LTL`/`White Glove` that actually ships UPS **is** updated — the carrier, not
-  the tag, decides (this was the Nicole / `#BE66021836346` case).
-- **Forward-only + update-only.** Status is only ever advanced, never dragged back (reuses
-  Track A's guard; parity asserted in `selftest_parcel_tracking.py`). The job never creates
-  an Airtable row — a fulfillment whose shipment isn't in Airtable is skipped.
-- **First deploy ships `DRY_RUN=true`** (set in the workflow). It logs the per-shipment
-  would-updates and writes nothing. Confirm them, then flip `DRY_RUN=true` → `false` for the
-  parcel step in `deploy-cloud-run.yml` and push.
+A shipment is updated only when all of these hold:
+
+- **Its order goes to Airtable.** The ORDER carries the `Airtable` tag now. The
+  fulfillment's own tags are a snapshot from when it was created, so a shipment from an
+  order tagged later (inventory-hold release) is judged by the order, not the fulfillment.
+  The job reads every fulfillment in the window plus the Airtable-tagged orders updated in
+  the same window (a new fulfillment updates its order, so both land in the window).
+- **It shipped UPS** (`PARCEL_CARRIERS`, default `ups`). DHL / FedEx are off by default: on
+  Airtable orders they are mostly consolidated freight PROs (one number on several orders).
+- **The tracking came from the 3PL integration** (`PARCEL_FULFILLMENT_INTEGRATIONS`, default
+  `ac2828fbaa3d2a0e` = Flexe). Fulfillments from any other source are ignored.
+- **Its Airtable row already exists**, found by SR ID. The job never creates a row.
+
+Status is only ever advanced, never dragged back (reuses Track A's guard; parity asserted in
+`selftest_parcel_tracking.py`), and a re-run with nothing new writes nothing.
+
 - **Live-test one order** without scanning the window: **Actions → Run Cloud Run Job →
   `pipe17-parcel-tracking`**, args `main_parcel_tracking.py,--ext-order-id,#BE66021836346`
-  (add `,--dry-run` to force a dry run even after the flag is flipped).
-- Reads with `PIPE17_API_KEY` (bound to `pipe17-api-key`) — the same key Track A uses for
-  `/shipments`; `/fulfillments` is the same order channel. If Pipe17 ever scopes
-  `/fulfillments` to a different key, set `PIPE17_FULFILLMENT_READ_KEY`.
+  (add `,--dry-run` to force a dry run).
+- **Backfill a wider window**: same workflow, env
+  `PARCEL_TRACKING_LOOKBACK_MINUTES=58000` (about 40 days), task timeout `1800s`.
+- Reads with `PIPE17_API_KEY` (bound to `pipe17-api-key`), the same key Track A uses for
+  `/shipments`. If Pipe17 ever scopes `/fulfillments` to a different key, set
+  `PIPE17_FULFILLMENT_READ_KEY`.
 - `PARCEL_TRACKING_LOOKBACK_MINUTES` (default 120) is the window; keep it comfortably wider
   than the scheduler cadence so a late run never drops a shipment.
+- To override a list setting by hand, escape the commas for gcloud:
+  `gcloud run jobs update pipe17-parcel-tracking --region europe-west1 --update-env-vars='^;^PARCEL_CARRIERS=ups,usps'`.
+  The next push redeploys with `--set-env-vars` and drops it, so prefer changing the default
+  in `config.py`.
 
 ### Scheduler (every 30 min)
 
+Created 2026-12-17 (it had never existed, so the job did not run on its own before then).
+The other schedules use the `pipe17-sync-invoker` service account:
+
 ```bash
-PROJECT_ID=pipe17-b2bops
-REGION=europe-west1
-PROJECT_NUM=$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')
-INVOKER_SA=$(gcloud scheduler jobs describe pipe17-airtable-sync-schedule \
-  --location "$REGION" --project "$PROJECT_ID" \
-  --format='value(httpTarget.oidcToken.serviceAccountEmail)')   # same SA as the others
+INVOKER_SA=pipe17-sync-invoker@pipe17-b2bops.iam.gserviceaccount.com
+
+gcloud run jobs add-iam-policy-binding pipe17-parcel-tracking \
+  --project pipe17-b2bops --region europe-west1 \
+  --member="serviceAccount:$INVOKER_SA" --role=roles/run.invoker
 
 gcloud scheduler jobs create http pipe17-parcel-tracking-schedule \
-  --project "$PROJECT_ID" --location "$REGION" \
+  --project pipe17-b2bops --location europe-west1 \
   --schedule="*/30 * * * *" --time-zone="Etc/UTC" \
-  --uri="https://$REGION-run.googleapis.com/apis/run.googleapis.com/v1/namespaces/$PROJECT_NUM/jobs/pipe17-parcel-tracking:run" \
+  --uri="https://europe-west1-run.googleapis.com/apis/run.googleapis.com/v1/namespaces/5442231412/jobs/pipe17-parcel-tracking:run" \
   --http-method=POST \
   --oauth-service-account-email="$INVOKER_SA" \
   --oauth-token-scope="https://www.googleapis.com/auth/cloud-platform"
 ```
 
-(Mirror the other schedulers' `--oidc-*` flags if they use those instead of `--oauth-*`.)
+Verify: `gcloud run jobs executions list --job pipe17-parcel-tracking --region europe-west1
+--limit 3` should show `RUN BY: pipe17-sync-invoker@...`.
 
 ## Retiring the HubSpot Operations Pipeline (replaces two zaps)
 
