@@ -651,16 +651,21 @@ F_PARCEL_TRACKING = os.environ.get("F_PARCEL_TRACKING", "fldMCwPpccc9paBE0")
 # The in-transit Status option written when a parcel shipment ships (matches STATUS_MAP
 # and SHIP_STATUS_RANK's "In-Transit").
 SHIP_STATUS_IN_TRANSIT = os.environ.get("SHIP_STATUS_IN_TRANSIT", "In-Transit")
-# Carriers that count as PARCEL. Only these (Pipe17-fulfilled) shipments are auto-advanced;
-# freight carriers not listed here are excluded. Case-insensitive substring match against
-# the fulfillment's shippingCarrier, so service variants like "UPS Ground" / "USPS Priority"
-# match on the base name. The primary LTL guard is architectural (freight is booked in
-# Airtable and never produces a Pipe17 fulfillment); this allowlist is the backstop.
+# Carriers that count as PARCEL. Only these shipments are auto-advanced. Case-insensitive
+# substring match against the fulfillment's shippingCarrier, so "UPS Ground" matches "ups".
+# UPS only by default: the DHL / FedEx "tracking numbers" the 3PL reports on Airtable orders
+# are mostly consolidated freight PROs (one number across several orders), not parcel
+# tracking, so writing them would make freight rows look like parcel shipments.
 PARCEL_CARRIERS = tuple(
-    s.strip().lower() for s in os.environ.get(
-        "PARCEL_CARRIERS",
-        "ups,fedex,usps,dhl,ontrac,lasership,canada post,purolator"
-    ).split(",") if s.strip())
+    s.strip().lower() for s in os.environ.get("PARCEL_CARRIERS", "ups").split(",")
+    if s.strip())
+# Pipe17 integration ids whose fulfillments are trusted for parcel tracking: the 3PL
+# connector that reports the carrier label (Flexe). Fulfillments from any other source
+# (manual entry, email 3PLs, channels) are ignored. Blank = accept any integration.
+PARCEL_FULFILLMENT_INTEGRATIONS = frozenset(
+    s.strip() for s in os.environ.get(
+        "PARCEL_FULFILLMENT_INTEGRATIONS", "ac2828fbaa3d2a0e").split(",")
+    if s.strip())
 # Fulfillment statuses that are NOT a live shipment — skip tracking/status writes for these.
 PARCEL_SKIP_FULFILLMENT_STATUSES = {
     s.strip() for s in os.environ.get(
