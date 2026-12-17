@@ -545,17 +545,24 @@ PIPE17_RFF_STATUS = os.environ.get("PIPE17_RFF_STATUS", "readyForFulfillment")
 PIPE17_HOLD_TAG = os.environ.get("PIPE17_HOLD_TAG", "B2BInventoryHold")
 PIPE17_CONFIRM_REVIEW_TAG = os.environ.get("PIPE17_CONFIRM_REVIEW_TAG", "B2BConfirmReview")
 
-# --- Committed / quote-signed ingestion ("Awaiting Payment") ----------------
+# --- Committed / quote-signed ingestion ("DealCommittedUnpaid") -------------
 # A deal reaching a committed/quote-signed stage (below) is ingested automatically —
 # no inventory_hold_approved checkbox needed — so inventory is locked while payment is
-# pending. The order has the SAME shape as a hold (readyForFulfillment, off the Ops
-# board via B2BInventoryHold, inventory committed) but carries an extra "Awaiting
-# Payment" label + a payment-pending note. Ready for Ops later releases it (note
-# cleared, hold/awaiting tags dropped, Airtable + ConfirmReview added). B2BInventoryHold
-# stays as the functional guard so the existing Ops automation keeps the SRs parked —
-# no new Ops automation needed. Empty HS_COMMITTED_STAGE_IDS disables this path.
+# pending. The order has the SAME shape as a hold (readyForFulfillment, inventory
+# committed, kept off the Ops board by withholding the Airtable tag) but carries the
+# DealCommittedUnpaid label + a payment-pending note. Ready for Ops later releases it
+# (note cleared, the label dropped, Airtable + ConfirmReview added).
+#
+# Tag split (Gina/Adam 12/17): B2BInventoryHold is reserved for the checkbox-driven
+# pre-90% hold (Sales asking Planning to commit inventory early). The 90/95% auto-ingest
+# instead carries DealCommittedUnpaid so the two cases are distinguishable; the order is
+# kept off the Ops board by not having the Airtable tag (no Pipe17 automation keys on
+# either label). Empty HS_COMMITTED_STAGE_IDS disables this path.
 HS_COMMITTED_STAGE_IDS = tuple(s for s in os.environ.get(
     "HS_COMMITTED_STAGE_IDS", "1492994,1492995").split(",") if s)   # Committed Deal (90%), Deposit Invoice Sent (95%)
+PIPE17_COMMITTED_UNPAID_TAG = os.environ.get("PIPE17_COMMITTED_UNPAID_TAG", "DealCommittedUnpaid")
+# Legacy label the committed-stage order used to carry; kept only so it is stripped off
+# existing orders on their next sync (never applied any more).
 PIPE17_AWAITING_PAYMENT_TAG = os.environ.get("PIPE17_AWAITING_PAYMENT_TAG", "Awaiting Payment")
 PIPE17_AWAITING_PAYMENT_NOTE = os.environ.get(
     "PIPE17_AWAITING_PAYMENT_NOTE", "Proposal signed, invoice not yet paid. Do not process.")
