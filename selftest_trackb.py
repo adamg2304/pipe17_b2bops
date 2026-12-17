@@ -338,8 +338,8 @@ check("released order missing only the customer object -> updated, customer back
 
 # ---------------------------------------------------------------------------
 print("3b) committed / quote-signed ingestion (awaiting_payment)")
-from config import (HS_COMMITTED_STAGE_IDS, PIPE17_AWAITING_PAYMENT_TAG,
-                    PIPE17_AWAITING_PAYMENT_NOTE)
+from config import (HS_COMMITTED_STAGE_IDS, PIPE17_COMMITTED_UNPAID_TAG,
+                    PIPE17_AWAITING_PAYMENT_TAG, PIPE17_AWAITING_PAYMENT_NOTE)
 COMMITTED = HS_COMMITTED_STAGE_IDS[0]            # 1492994 Committed Deal (90%)
 COMMITTED2 = HS_COMMITTED_STAGE_IDS[-1]          # 1492995 Deposit Invoice Sent (95%)
 
@@ -351,14 +351,15 @@ check("committed stage, NO checkbox -> awaiting_payment (auto)",
 check("deposit-invoice-sent (95%) -> awaiting_payment",
       hold_sync.classify(deal_with(COMMITTED2, False)) == "awaiting_payment")
 
-# CREATE: order shape = RFF, B2BInventoryHold + Awaiting Payment (no Airtable),
+# CREATE: order shape = RFF, DealCommittedUnpaid (NOT B2BInventoryHold, NOT Airtable),
 # payment-pending note, inventory_hold=true.
 res, ext, hsf, p17 = reconcile(deal_with(COMMITTED, False))
 check("committed create -> created", res == "created")
 ap_body = p17.created[0]
 check("awaiting_payment status = readyForFulfillment", ap_body["status"] == PIPE17_RFF_STATUS)
-check("awaiting_payment tags: B2BInventoryHold + Awaiting Payment, no Airtable",
-      PIPE17_HOLD_TAG in ap_body["tags"] and PIPE17_AWAITING_PAYMENT_TAG in ap_body["tags"]
+check("awaiting_payment tags: DealCommittedUnpaid, NOT B2BInventoryHold, NOT Airtable",
+      PIPE17_COMMITTED_UNPAID_TAG in ap_body["tags"]
+      and PIPE17_HOLD_TAG not in ap_body["tags"]
       and PIPE17_AIRTABLE_TAG not in ap_body["tags"])
 check("awaiting_payment carries payment-pending note",
       not PIPE17_AWAITING_PAYMENT_NOTE
@@ -366,10 +367,10 @@ check("awaiting_payment carries payment-pending note",
 check("awaiting_payment inventory_hold=true",
       not PIPE17_HOLD_CF_NAME or _cf(ap_body, PIPE17_HOLD_CF_NAME) == PIPE17_HOLD_CF_HELD)
 
-# DEDUPE: an existing awaiting_payment order already matching -> unchanged, NO 2nd create.
+# DEDUPE: an existing committed-unpaid order already matching -> unchanged, NO 2nd create.
 EXISTING_AP = {"orderId": "AP1", "status": PIPE17_RFF_STATUS,
                "lineItems": EXISTING_HOLD["lineItems"],
-               "tags": ["White Glove", "B2B", PIPE17_HOLD_TAG, PIPE17_AWAITING_PAYMENT_TAG],
+               "tags": ["White Glove", "B2B", PIPE17_COMMITTED_UNPAID_TAG],
                "customer": {"firstName": "Any", "lastName": "Contact", "email": "a@x.com"},
                "shippingAddress": {"firstName": "Any", "lastName": "Contact", "email": "a@x.com",
                                    "company": "Hold Co"},
@@ -378,25 +379,40 @@ res, _, _, p17 = reconcile(deal_with(COMMITTED, False), existing=EXISTING_AP)
 check("committed dedupe: matching order -> unchanged, no second create",
       res == "unchanged" and not p17.created and not p17.updated)
 
-# An existing plain HOLD order converts to awaiting_payment in place at committed (no dup).
+# An existing plain HOLD order converts to committed-unpaid in place at committed (no dup):
+# B2BInventoryHold is dropped (it was a checkbox hold, now it is a 90/95% committed order).
 res, _, _, p17 = reconcile(deal_with(COMMITTED, True), existing=EXISTING_HOLD)
 check("hold order -> committed converts in place (updated, no create)",
       res == "updated" and not p17.created and len(p17.updated) == 1)
 _, conv = p17.updated[0]
-check("converted order gains Awaiting Payment + keeps B2BInventoryHold",
-      PIPE17_AWAITING_PAYMENT_TAG in conv["tags"] and PIPE17_HOLD_TAG in conv["tags"])
+check("converted order gains DealCommittedUnpaid + drops B2BInventoryHold",
+      PIPE17_COMMITTED_UNPAID_TAG in conv["tags"] and PIPE17_HOLD_TAG not in conv["tags"])
 check("converted order note swapped to payment-pending",
       not PIPE17_AWAITING_PAYMENT_NOTE
       or conv.get(PIPE17_HOLD_NOTE_FIELD) == PIPE17_AWAITING_PAYMENT_NOTE)
 
-# RELEASE: awaiting_payment -> Ready for Ops clears note, drops HOLD + Awaiting Payment,
+# MIGRATION: a legacy committed order still carrying the retired labels (B2BInventoryHold +
+# "Awaiting Payment") is re-synced at committed -> both drop, DealCommittedUnpaid is set.
+LEGACY_AP = {"orderId": "AP0", "status": PIPE17_RFF_STATUS,
+             "lineItems": EXISTING_HOLD["lineItems"],
+             "tags": ["White Glove", "B2B", PIPE17_HOLD_TAG, PIPE17_AWAITING_PAYMENT_TAG],
+             PIPE17_HOLD_NOTE_FIELD: PIPE17_AWAITING_PAYMENT_NOTE}
+res, _, _, p17 = reconcile(deal_with(COMMITTED, False), existing=LEGACY_AP)
+check("legacy committed order migrates -> updated", res == "updated")
+_, mig = p17.updated[0]
+check("migration: DealCommittedUnpaid in; B2BInventoryHold + Awaiting Payment out",
+      PIPE17_COMMITTED_UNPAID_TAG in mig["tags"]
+      and PIPE17_HOLD_TAG not in mig["tags"]
+      and PIPE17_AWAITING_PAYMENT_TAG not in mig["tags"])
+
+# RELEASE: committed-unpaid -> Ready for Ops clears note, drops DealCommittedUnpaid,
 # adds Airtable + ConfirmReview.
 res, _, _, p17 = reconcile(deal_with(HS_READY_FOR_OPS_STAGE_ID, False), existing=EXISTING_AP)
 check("awaiting_payment -> RFO = updated", res == "updated")
 _, rel = p17.updated[0]
-check("RFO release: Airtable + ConfirmReview in; HOLD + Awaiting Payment out",
+check("RFO release: Airtable + ConfirmReview in; DealCommittedUnpaid out",
       PIPE17_AIRTABLE_TAG in rel["tags"] and PIPE17_CONFIRM_REVIEW_TAG in rel["tags"]
-      and PIPE17_HOLD_TAG not in rel["tags"] and PIPE17_AWAITING_PAYMENT_TAG not in rel["tags"])
+      and PIPE17_COMMITTED_UNPAID_TAG not in rel["tags"] and PIPE17_HOLD_TAG not in rel["tags"])
 check("RFO release clears the payment-pending note",
       not PIPE17_AWAITING_PAYMENT_NOTE or rel.get(PIPE17_HOLD_NOTE_FIELD) == "")
 

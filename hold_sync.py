@@ -5,29 +5,30 @@ reconciled to the deal's current shape. Per deal, classify by stage (+ the
 inventory_hold_approved checkbox for the optional early hold):
 
   awaiting_payment  stage in COMMITTED_STAGES (Committed 90% / Deposit Invoice Sent 95%)
-                    -> order at readyForFulfillment, tags B2BInventoryHold + "Awaiting
-                       Payment" (no Airtable), note "Proposal signed … Do not process."
-                       Ingested automatically — no checkbox needed — so inventory is
-                       locked while payment is pending.
+                    -> order at readyForFulfillment, tag DealCommittedUnpaid (no Airtable),
+                       note "Proposal signed … Do not process." Ingested automatically —
+                       no checkbox needed — so inventory is locked while payment is pending.
   hold              stage in HOLD_STAGES (earlier) and checkbox set
-                    -> same shape as awaiting_payment but with the DO-NOT-RELEASE note
-                       and no "Awaiting Payment" label (the optional sales-requested
-                       pre-signature reservation).
+                    -> same shape but tagged B2BInventoryHold with the DO-NOT-RELEASE note
+                       (the optional sales-requested pre-signature reservation, where Sales
+                       asks Planning to commit inventory before the 90% stage).
   confirmed         stage == Ready for Ops (100%)
                     -> order at readyForFulfillment, tags Airtable + B2BConfirmReview +
                        routing, managed note cleared (released — Ops now processes).
   withdrawn         checkbox cleared in an early hold stage -> cancel the order IF it is
-                    still a hold (pre-release).
+                    still reserving (pre-release).
   closed_lost       stage == Closed lost -> cancel the deal's order(s) so inventory
                     restocks, UNLESS a shipping request is in flight (then alert Ops and
                     leave it). Gated by CLOSED_LOST_CANCEL_ENABLED; off = legacy behavior
-                    (cancel a still-held single order only).
+                    (cancel a single still-reserving order only).
   noop              anything else
 
-All reserving shapes (awaiting_payment / hold / confirmed) commit inventory and generate
-shipping requests; the B2BInventoryHold tag + an Ops tag-keyed automation park the SRs in
-Review Required until Ready for Ops. B2BInventoryHold stays the functional guard for
-committed orders so no new Ops automation is needed.
+Tag split (Gina/Adam 12/17): B2BInventoryHold is reserved for the checkbox-driven pre-90%
+hold; the 90/95% auto-ingest carries DealCommittedUnpaid instead, so the two are
+distinguishable. Both reserving shapes commit inventory and generate shipping requests, and
+are kept off the Ops board by WITHHOLDING the Airtable tag (Track A only syncs Airtable-
+tagged orders) — no Pipe17 automation keys on either label. Ready for Ops drops the
+reserving label and adds Airtable + B2BConfirmReview, releasing the order to Ops.
 
 Update is signature-gated: an existing order is PUT only when its line items
 (sorted sku+qty+price), tags, status, managed note or tax actually differ, so we don't
@@ -47,7 +48,7 @@ from config import (
     HS_HOLD_STAGE_IDS, HS_COMMITTED_STAGE_IDS,
     HS_READY_FOR_OPS_STAGE_ID, HS_LOST_STAGE_ID,
     PIPE17_RFF_STATUS, PIPE17_HOLD_TAG, PIPE17_CONFIRM_REVIEW_TAG, PIPE17_AIRTABLE_TAG,
-    PIPE17_AWAITING_PAYMENT_TAG, PIPE17_AWAITING_PAYMENT_NOTE,
+    PIPE17_COMMITTED_UNPAID_TAG, PIPE17_AWAITING_PAYMENT_TAG, PIPE17_AWAITING_PAYMENT_NOTE,
     PIPE17_HOLD_NOTE, PIPE17_HOLD_NOTE_FIELD,
     PIPE17_HOLD_CF_NAME, PIPE17_HOLD_CF_HELD, PIPE17_HOLD_CF_RELEASED,
     HOLD_RFO_SLACK_ALERT,
@@ -140,10 +141,13 @@ def _dedup(seq):
 
 
 def desired_tags(action, routing_tags):
-    """Tag set for a NEW order. routing_tags already carries B2B + any shipping tags."""
+    """Tag set for a NEW order. routing_tags already carries B2B + any shipping tags.
+
+    Tag split (12/17): B2BInventoryHold is reserved for the checkbox-driven early hold;
+    the 90/95% committed auto-ingest carries DealCommittedUnpaid instead."""
     routing = list(routing_tags or [])
     if action == "awaiting_payment":
-        return _dedup(routing + [PIPE17_HOLD_TAG, PIPE17_AWAITING_PAYMENT_TAG])
+        return _dedup(routing + [PIPE17_COMMITTED_UNPAID_TAG])
     if action == "hold":
         return _dedup(routing + [PIPE17_HOLD_TAG])
     if action == "confirmed":
@@ -153,8 +157,22 @@ def desired_tags(action, routing_tags):
 
 # Tags this reconcile owns and sets per state. Every other tag on an existing order
 # (freight tags like LTL, and anything Ops or a Pipe17 automation added) is preserved.
+# PIPE17_AWAITING_PAYMENT_TAG is the retired 90/95% label: still managed so it is stripped
+# off existing orders on their next sync, but never applied any more.
 _MANAGED_TAGS = (PIPE17_HOLD_TAG, PIPE17_CONFIRM_REVIEW_TAG, PIPE17_AIRTABLE_TAG,
-                 PIPE17_AWAITING_PAYMENT_TAG)
+                 PIPE17_COMMITTED_UNPAID_TAG, PIPE17_AWAITING_PAYMENT_TAG)
+
+# Markers that an order is still reserving (pre-release): the checkbox hold tag or the
+# committed-unpaid tag (plus the retired label, so legacy orders still count). Released
+# orders (Airtable / ConfirmReview) carry none of these.
+_RESERVING_TAGS = tuple(t for t in
+                        (PIPE17_HOLD_TAG, PIPE17_COMMITTED_UNPAID_TAG, PIPE17_AWAITING_PAYMENT_TAG) if t)
+
+
+def _still_reserving(existing):
+    """True when the order still carries a reserving marker (not yet released to Ops)."""
+    tags = (existing or {}).get("tags") or []
+    return any(t in tags for t in _RESERVING_TAGS)
 
 # Notes this reconcile owns. On release (confirmed) any of these present on the order is
 # stripped, so a released order never carries a do-not-process/do-not-release note; Ops
@@ -164,12 +182,14 @@ _MANAGED_NOTES = tuple(n for n in (PIPE17_HOLD_NOTE, PIPE17_AWAITING_PAYMENT_NOT
 
 def merge_tags(existing_tags, action):
     """Desired tags for an EXISTING order: keep every non-managed tag it already has,
-    then set only our managed tags for this state. awaiting_payment -> +HOLD +Awaiting
-    Payment; hold -> +HOLD; confirmed -> +Airtable +ConfirmReview (released, hold/awaiting
-    dropped). This never strips LTL or Ops-added tags, which a from-scratch rebuild would."""
+    then set only our managed tags for this state. awaiting_payment -> +DealCommittedUnpaid;
+    hold -> +B2BInventoryHold; confirmed -> +Airtable +ConfirmReview (released, the reserving
+    labels dropped). This never strips LTL or Ops-added tags, which a from-scratch rebuild
+    would, and it drops the retired "Awaiting Payment" / B2BInventoryHold labels off a
+    committed order as it migrates to DealCommittedUnpaid."""
     kept = [t for t in (existing_tags or []) if t not in _MANAGED_TAGS]
     if action == "awaiting_payment":
-        add = [PIPE17_HOLD_TAG, PIPE17_AWAITING_PAYMENT_TAG]
+        add = [PIPE17_COMMITTED_UNPAID_TAG]
     elif action == "hold":
         add = [PIPE17_HOLD_TAG]
     elif action == "confirmed":
@@ -279,7 +299,9 @@ def reconcile_deal(deal, *, hs, p17w, key_map, dry_run, order_suffix=""):
         # Dedupe: an order already exists for this deal — reconcile it in place, never
         # create a second one.
         oid = p17w.order_id_of(existing) or ext
-        was_held = PIPE17_HOLD_TAG in (existing.get("tags") or [])
+        # Was this order still reserving (a checkbox hold OR a committed-unpaid order) before
+        # this sync? Used to fire the RFO alert on the reserving -> Ready for Ops flip.
+        was_held = _still_reserving(existing)
         # Preserve the existing order's non-managed tags (LTL, Ops/automation tags);
         # only flip our own state tags. Never rebuild the tag list from scratch.
         desired = merge_tags(existing.get("tags"), action)
@@ -352,10 +374,10 @@ def reconcile_deal(deal, *, hs, p17w, key_map, dry_run, order_suffix=""):
         return _closed_lost(deal_id, currency, api_key, ext, existing, hs, p17w, dry_run)
 
     # action == "withdrawn": checkbox cleared in an early hold stage. Legacy narrow
-    # cancel — only a still-held order (pre-release).
+    # cancel — only a still-reserving order (pre-release).
     if not existing:
         return "noop", ext
-    if PIPE17_HOLD_TAG not in (existing.get("tags") or []):
+    if not _still_reserving(existing):
         return "noop_released", ext   # already released/confirmed — leave it alone
     oid = p17w.order_id_of(existing) or ext
     if dry_run:
@@ -389,10 +411,11 @@ def _closed_lost(deal_id, currency, api_key, ext, existing, hs, p17w, dry_run):
     shipping request is in flight (then leave it and alert Ops). Idempotent (skips orders
     already canceled). Writes the result back to the deal. Gated by CLOSED_LOST_CANCEL_ENABLED."""
     if not CLOSED_LOST_CANCEL_ENABLED:
-        # Legacy behavior: cancel a still-held single order only.
+        # Legacy behavior: cancel a single still-reserving order only (checkbox hold or
+        # committed-unpaid); a released order is left alone.
         if not existing:
             return "noop", ext
-        if PIPE17_HOLD_TAG not in (existing.get("tags") or []):
+        if not _still_reserving(existing):
             return "noop_released", ext
         if dry_run:
             log.info("[DRY_RUN] closed_lost(legacy): would CANCEL held order %s (deal %s)", ext, deal_id)
