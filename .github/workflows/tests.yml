@@ -43,3 +43,4 @@ jobs:
           python selftest_cancel_stale_shipments.py
           python selftest_migrate_replaced_status.py
           python selftest_ops_status.py
+          python selftest_status_audit.py

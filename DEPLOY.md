@@ -314,3 +314,36 @@ done
   in step 4 must exactly match `owner/repo` (case-sensitive).
 - Reading job logs afterwards is unchanged (handoff §7):
   `gcloud logging read 'resource.type="cloud_run_job" AND resource.labels.job_name="<job>"' --project pipe17-b2bops --limit 40 --freshness=15m --format='value(timestamp,textPayload)' --order=desc`
+
+
+### Status audit (weekly, read-only)
+
+`pipe17-status-audit` runs `status_audit.py`: it compares every active Airtable Shipments
+row with its Pipe17 shipping request by stage (pending / warehouse / shipped /
+cancelled), posts a summary to the alerts Slack webhook, and logs the full CSV
+(`AUDIT_CSV` lines). It writes nothing. The deploy workflow builds the job on every
+push; the weekly schedule is a one-time Cloud Scheduler entry (Mondays 08:17 New York):
+
+```bash
+PROJECT_ID=pipe17-b2bops
+REGION=europe-west1
+PROJECT_NUM=$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')
+INVOKER_SA=$(gcloud scheduler jobs describe pipe17-airtable-sync-schedule \
+  --location "$REGION" --project "$PROJECT_ID" \
+  --format='value(httpTarget.oidcToken.serviceAccountEmail)')
+
+gcloud run jobs add-iam-policy-binding pipe17-status-audit \
+  --project "$PROJECT_ID" --region "$REGION" \
+  --member="serviceAccount:$INVOKER_SA" --role="roles/run.invoker"
+
+gcloud scheduler jobs create http pipe17-status-audit-weekly \
+  --project "$PROJECT_ID" --location "$REGION" \
+  --schedule="17 8 * * 1" --time-zone="America/New_York" \
+  --uri="https://$REGION-run.googleapis.com/apis/run.googleapis.com/v1/namespaces/$PROJECT_NUM/jobs/pipe17-status-audit:run" \
+  --http-method=POST \
+  --oauth-service-account-email="$INVOKER_SA" \
+  --oauth-token-scope="https://www.googleapis.com/auth/cloud-platform"
+```
+
+Run it on demand from GitHub: Actions, "Run Cloud Run Job", job `pipe17-status-audit`,
+`log_lines` 3000.

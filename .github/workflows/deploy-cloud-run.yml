@@ -28,7 +28,7 @@ on:
         description: "Which job(s) to deploy"
         type: choice
         default: both
-        options: [both, track-a, track-b, inventory, reconcile, parcel-tracking, repair]
+        options: [both, track-a, track-b, inventory, reconcile, parcel-tracking, status-audit, repair]
 
 env:
   GCP_PROJECT: pipe17-b2bops
@@ -131,6 +131,21 @@ jobs:
             --command python --args main_parcel_tracking.py \
             --set-secrets=PIPE17_API_KEY=pipe17-api-key:latest,AIRTABLE_API_KEY=airtable-pat:latest,SLACK_WEBHOOK_URL=slack-webhook-url:latest \
             --set-env-vars=DRY_RUN=false,PARCEL_TRACKING_LOOKBACK_MINUTES=120
+
+      # Weekly read-only status audit (Airtable Shipments vs Pipe17 SRs). Posts a Slack
+      # summary; the full CSV is in the execution's log. Writes nothing. Scheduled weekly
+      # by Cloud Scheduler (DEPLOY.md, "Status audit").
+      - name: Deploy Status audit (pipe17-status-audit)
+        if: ${{ github.event_name == 'push' || inputs.target == 'both' || inputs.target == 'status-audit' }}
+        run: |
+          gcloud run jobs deploy pipe17-status-audit \
+            --source . \
+            --project "$GCP_PROJECT" \
+            --region "$GCP_REGION" \
+            --tasks 1 --max-retries 0 --task-timeout 1800s \
+            --command python --args status_audit.py \
+            --set-secrets=PIPE17_API_KEY=pipe17-api-key:latest,AIRTABLE_API_KEY=airtable-pat:latest,HUBSPOT_TOKEN=hubspot-token:latest,SLACK_WEBHOOK_URL=slack-webhook-url:latest \
+            --set-env-vars=DRY_RUN=true
 
       # The ops "Sync Repair Requests" webhook service. It runs the same shipment_sync
       # code as Track A, so it deploys on every push too: while it was manual-only it ran
