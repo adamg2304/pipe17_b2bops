@@ -132,16 +132,17 @@ jobs:
             --set-secrets=PIPE17_API_KEY=pipe17-api-key:latest,AIRTABLE_API_KEY=airtable-pat:latest,SLACK_WEBHOOK_URL=slack-webhook-url:latest \
             --set-env-vars=DRY_RUN=false,PARCEL_TRACKING_LOOKBACK_MINUTES=120
 
-      # Manual-only (never on push): the ops "Sync Repair Requests" webhook service.
-      # Deploy this once the repair table, its field-ID env vars, and the
-      # repair-webhook-secret secret exist. See REPAIR_SETUP.md. It is a Cloud Run
-      # SERVICE (HTTP), not a job. --allow-unauthenticated because Airtable calls it;
-      # requests are authenticated by the X-Repair-Secret header (REPAIR_WEBHOOK_SECRET).
-      # The REPAIR_REQUESTS_TABLE + RF_* field-ID env vars are set here as placeholders
-      # and must be filled via `gcloud run services update pipe17-repair --set-env-vars=...`
-      # (REPAIR_SETUP.md has the exact command) — unset, the writeback safely no-ops.
+      # The ops "Sync Repair Requests" webhook service. It runs the same shipment_sync
+      # code as Track A, so it deploys on every push too: while it was manual-only it ran
+      # October code for two months and wrote Shipments rows without the shipping request
+      # ID, which the keyed sync then duplicated (#99546668). It is a Cloud Run SERVICE
+      # (HTTP), not a job. --allow-unauthenticated because Airtable calls it; requests are
+      # authenticated by the X-Repair-Secret header (REPAIR_WEBHOOK_SECRET). The
+      # REPAIR_REQUESTS_TABLE + RF_* field-ID env vars were set by hand with
+      # `gcloud run services update` (REPAIR_SETUP.md), so this uses --update-env-vars,
+      # which keeps them; --set-env-vars would wipe them.
       - name: Deploy Repair service (pipe17-repair)
-        if: ${{ inputs.target == 'repair' }}
+        if: ${{ github.event_name == 'push' || inputs.target == 'repair' }}
         run: |
           gcloud run deploy pipe17-repair \
             --source . \
@@ -149,5 +150,5 @@ jobs:
             --region "$GCP_REGION" \
             --command gunicorn --args repair_service:app,--bind,:8080,--timeout,120 \
             --allow-unauthenticated \
-            --set-secrets=PIPE17_API_KEY=pipe17-api-key:latest,AIRTABLE_API_KEY=airtable-pat:latest,HUBSPOT_TOKEN=hubspot-token:latest,SLACK_WEBHOOK_URL=slack-webhook-url:latest,PIPE17_INVENTORY_READ_KEY=pipe17-catalog-key:latest,REPAIR_WEBHOOK_SECRET=repair-webhook-secret:latest \
-            --set-env-vars=PIPE17_TAG_FILTER=Airtable
+            --update-secrets=PIPE17_API_KEY=pipe17-api-key:latest,AIRTABLE_API_KEY=airtable-pat:latest,HUBSPOT_TOKEN=hubspot-token:latest,SLACK_WEBHOOK_URL=slack-webhook-url:latest,PIPE17_INVENTORY_READ_KEY=pipe17-catalog-key:latest,REPAIR_WEBHOOK_SECRET=repair-webhook-secret:latest \
+            --update-env-vars=PIPE17_TAG_FILTER=Airtable
