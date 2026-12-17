@@ -104,6 +104,13 @@ def _money(v):
     return round(float(n), 2) if n is not None else 0.0
 
 
+def _has_person(addr):
+    """True when a shipping address already carries an individual contact (not just a
+    company + street). Used to decide whether the order's contact needs backfilling."""
+    a = addr or {}
+    return bool(a.get("firstName") or a.get("lastName") or a.get("email"))
+
+
 # --- pure helpers (unit-tested offline) ------------------------------------
 
 def classify(deal):
@@ -312,25 +319,40 @@ def reconcile_deal(deal, *, hs, p17w, key_map, dry_run, order_suffix=""):
         # Managed note: on release (confirmed) strip any managed note that's present; while
         # reserving, set the note when it differs from the one this state should carry.
         new_note, note_change = _reconcile_note(action, existing)
+        # Contact backfill (set-if-missing): a legacy order created before the deal's
+        # contact was attached can sit with no top-level customer (and sometimes no named
+        # shipping address) even though the deal now has a contact. Fill it from the freshly
+        # built body ONLY when the order lacks it — never overwrite a customer or a named
+        # shipping address already present, so Ops edits survive. This heals such orders on
+        # their next in-window sync; orders whose deal has left the window are handled by the
+        # one-off backfill_order_customers.py pass.
+        cust_missing = bool(body.get("customer")) and not existing.get("customer")
+        ship_missing = bool(body.get("shippingAddress")) and not _has_person(existing.get("shippingAddress"))
+        contact_missing = cust_missing or ship_missing
         if not same_lines and _DEBUG:
             log.info("[DEBUG] %s line mismatch:\n  existing=%s\n  body    =%s",
                      ext, sig_existing, sig_body)
         if not same_tags and _DEBUG:
             log.info("[DEBUG] %s tag change: existing=%s desired=%s",
                      ext, existing.get("tags"), desired)
-        if same_lines and same_tags and same_status and not note_change and not tax_changed:
+        if same_lines and same_tags and same_status and not note_change and not tax_changed and not contact_missing:
             return "unchanged", ext
         if dry_run:
-            log.info("[DRY_RUN] %s: would UPDATE %s (lines_changed=%s tags_changed=%s status_changed=%s note_changed=%s tax_changed=%s)",
-                     action, ext, not same_lines, not same_tags, not same_status, note_change, tax_changed)
+            log.info("[DRY_RUN] %s: would UPDATE %s (lines_changed=%s tags_changed=%s status_changed=%s note_changed=%s tax_changed=%s contact_backfill=%s)",
+                     action, ext, not same_lines, not same_tags, not same_status, note_change, tax_changed, contact_missing)
             return "would_update", ext
-        # Minimal PUT: only the fields we own. Leave shippingAddress / customer alone so
-        # Ops edits survive. lineItems only when changed; note only when it changed.
+        # Minimal PUT: only the fields we own. Leave an existing shippingAddress / customer
+        # alone so Ops edits survive; set them only when the order is missing them (backfill).
+        # lineItems only when changed; note only when it changed.
         update_body = {"status": PIPE17_RFF_STATUS, "tags": desired}
         if not same_lines:
             update_body["lineItems"] = body.get("lineItems")
         if PIPE17_HOLD_CF_NAME:
             update_body["customFields"] = body.get("customFields")
+        if cust_missing:
+            update_body["customer"] = body.get("customer")
+        if ship_missing:
+            update_body["shippingAddress"] = body.get("shippingAddress")
         if note_change:
             update_body[PIPE17_HOLD_NOTE_FIELD] = new_note   # "" clears the note
         if pricing_changed:

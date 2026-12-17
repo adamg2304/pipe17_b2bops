@@ -211,12 +211,17 @@ check("confirmed create -> inventory_hold=false custom field",
 check("confirmed create (deal straight to RFO) fires an RFO alert",
       len(_slack) == 1 and "Ready for Ops" in _slack[0])
 
-# UNCHANGED: existing order already matches the desired hold shape (already at RFF)
+# UNCHANGED: existing order already matches the desired hold shape (already at RFF).
+# Carries a customer + named shipping address, like a normally-created order, so the
+# contact-backfill (set-if-missing) leaves it alone and the unchanged path is exercised.
 EXISTING_HOLD = {"orderId": "O1",
                  "status": PIPE17_RFF_STATUS,
                  "lineItems": [{"sku": "11-03-00-50", "quantity": 2, "itemPrice": 250},
                                {"sku": "White Glove Delivery", "quantity": 1, "itemPrice": 100}],
                  "tags": ["White Glove", "B2B", PIPE17_HOLD_TAG],
+                 "customer": {"firstName": "Any", "lastName": "Contact", "email": "a@x.com"},
+                 "shippingAddress": {"firstName": "Any", "lastName": "Contact", "email": "a@x.com",
+                                     "company": "Hold Co"},
                  PIPE17_HOLD_NOTE_FIELD: PIPE17_HOLD_NOTE}
 res, _, _, p17 = reconcile(deal_with(HOLD_STAGE, True), existing=EXISTING_HOLD)
 check("hold unchanged when lines+tags+note match", res == "unchanged" and not p17.updated)
@@ -294,6 +299,44 @@ res, *_ = reconcile(deal_with(HOLD_STAGE, False), existing=None)
 check("withdrawn, no order -> noop", res == "noop")
 
 # ---------------------------------------------------------------------------
+print("3a-ii) contact backfill on existing orders (set-if-missing, never overwrite)")
+# A legacy order with NO customer and NO named shipping address, otherwise matching the
+# desired shape, must now UPDATE to backfill the contact (not report unchanged).
+LEGACY_NO_CONTACT = {"orderId": "L1", "status": PIPE17_RFF_STATUS,
+                     "lineItems": EXISTING_HOLD["lineItems"],
+                     "tags": ["White Glove", "B2B", PIPE17_HOLD_TAG],
+                     PIPE17_HOLD_NOTE_FIELD: PIPE17_HOLD_NOTE}
+res, _, _, p17 = reconcile(deal_with(HOLD_STAGE, True), existing=LEGACY_NO_CONTACT)
+check("legacy order missing contact -> updated (backfill), not unchanged",
+      res == "updated" and len(p17.updated) == 1)
+_, bf = p17.updated[0]
+check("backfill sets customer from the deal's contact", bf.get("customer", {}).get("email") == "a@x.com")
+check("backfill sets a named shipping address", (bf.get("shippingAddress") or {}).get("firstName") == "Any")
+res, *_ = reconcile(deal_with(HOLD_STAGE, True), existing=LEGACY_NO_CONTACT, dry_run=True)
+check("legacy missing-contact backfill DRY_RUN -> would_update", res == "would_update")
+
+# Never overwrite: an order that already has a customer keeps it; only the missing piece
+# (here the named shipping address) is filled.
+HAS_CUST_NO_SHIP = dict(LEGACY_NO_CONTACT,
+                        customer={"firstName": "Keep", "lastName": "Me", "email": "keep@x.com"})
+res, _, _, p17 = reconcile(deal_with(HOLD_STAGE, True), existing=HAS_CUST_NO_SHIP)
+check("existing customer is never overwritten (no customer in PUT)",
+      "customer" not in p17.updated[0][1])
+check("missing shipping person still backfilled", "shippingAddress" in p17.updated[0][1])
+
+# #BE68663511123 shape: a released (confirmed) order whose only gap is the top-level
+# customer object -> backfilled on its next RFO sync; the present shipping address is left be.
+CONFIRMED_NO_CUST = {"orderId": "C1", "status": PIPE17_RFF_STATUS,
+                     "lineItems": EXISTING_HOLD["lineItems"],
+                     "tags": [PIPE17_AIRTABLE_TAG, "White Glove", "B2B", PIPE17_CONFIRM_REVIEW_TAG],
+                     "shippingAddress": {"firstName": "Jenn", "lastName": "C",
+                                         "email": "j@x.com", "company": "Co"}}
+res, _, _, p17 = reconcile(deal_with(HS_READY_FOR_OPS_STAGE_ID, False), existing=CONFIRMED_NO_CUST)
+check("released order missing only the customer object -> updated, customer backfilled, address untouched",
+      res == "updated" and p17.updated[0][1].get("customer", {}).get("email") == "a@x.com"
+      and "shippingAddress" not in p17.updated[0][1])
+
+# ---------------------------------------------------------------------------
 print("3b) committed / quote-signed ingestion (awaiting_payment)")
 from config import (HS_COMMITTED_STAGE_IDS, PIPE17_COMMITTED_UNPAID_TAG,
                     PIPE17_AWAITING_PAYMENT_TAG, PIPE17_AWAITING_PAYMENT_NOTE)
@@ -328,6 +371,9 @@ check("awaiting_payment inventory_hold=true",
 EXISTING_AP = {"orderId": "AP1", "status": PIPE17_RFF_STATUS,
                "lineItems": EXISTING_HOLD["lineItems"],
                "tags": ["White Glove", "B2B", PIPE17_COMMITTED_UNPAID_TAG],
+               "customer": {"firstName": "Any", "lastName": "Contact", "email": "a@x.com"},
+               "shippingAddress": {"firstName": "Any", "lastName": "Contact", "email": "a@x.com",
+                                   "company": "Hold Co"},
                PIPE17_HOLD_NOTE_FIELD: PIPE17_AWAITING_PAYMENT_NOTE}
 res, _, _, p17 = reconcile(deal_with(COMMITTED, False), existing=EXISTING_AP)
 check("committed dedupe: matching order -> unchanged, no second create",
