@@ -120,5 +120,33 @@ reset()
 w, f = main.backfill_shipment_links(dry_run=True)
 check("backfill dry run: no writes", not calls["updates"] and not calls["uploaded"])
 
+# One-off packing-list backfill: generate a list for every row that has none, resolving by
+# SR id or shipment number, skipping canceled; rows with a file / no Pipe17 link are excluded.
+reset()
+main.at.list_records = lambda t, formula, field_ids=None: [
+    {"id": "p1", "fields": {NUM: "#99A.4", P17: "https://p17", KEY: "sid-A4"}},   # generate (by SR id)
+    {"id": "p2", "fields": {NUM: "#99A.5", P17: "https://p17"}},                   # generate (by number, no SR id)
+    {"id": "p3", "fields": {NUM: "#99A.6", P17: "https://p17", KEY: "sid-A6"}},    # canceled -> skip
+    {"id": "p4", "fields": {NUM: "#99A", FILE: ATT, P17: "https://p17"}},          # already has a list -> excluded
+    {"id": "p5", "fields": {NUM: "#99B.1"}},                                        # no Pipe17 link -> excluded
+]
+main.p17.get_order_shipments = lambda ext: {"#99A": [
+    {"shipmentId": "sid-A4", "extShipmentId": "#99A.4", "status": "fulfilled"},
+    {"shipmentId": "sid-A5", "extShipmentId": "#99A.5", "status": "sentToFulfillment"},
+    {"shipmentId": "sid-A6", "extShipmentId": "#99A.6", "status": "canceled"},
+]}.get(ext, [])
+made, skp, fl = main.backfill_packing_lists(dry_run=False)
+check("packing backfill: 2 generated (SR id + number), canceled skipped",
+      (made, skp, fl) == (2, 1, 0))
+check("packing backfill: two lists attached + two links written",
+      calls["attached"] == [b"RENDERED", b"RENDERED"] and len(links_written()) == 2)
+reset()
+main.at.list_records = lambda t, formula, field_ids=None: [
+    {"id": "p1", "fields": {NUM: "#99A.4", P17: "https://p17", KEY: "sid-A4"}}]
+main.p17.get_order_shipments = lambda ext: [
+    {"shipmentId": "sid-A4", "extShipmentId": "#99A.4", "status": "fulfilled"}]
+main.backfill_packing_lists(dry_run=True)
+check("packing backfill dry run: no writes", not calls["attached"] and not calls["updates"])
+
 print(f"\n{passed} passed, {failed} failed")
 raise SystemExit(1 if failed else 0)
