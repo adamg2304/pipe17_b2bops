@@ -97,6 +97,12 @@ class FakeAT:
             out.append({"id": rid, "fields": dict(self.rows[rid]["fields"])})
         return out
 
+    def find_unkeyed_rows(self, table, number_name, key_name, numbers):
+        nums = {str(n) for n in numbers if n}
+        return [{"id": r["id"], "createdTime": r["createdTime"], "fields": dict(r["fields"])}
+                for r in sorted(self.rows.values(), key=lambda r: r["createdTime"])
+                if not r["fields"].get(KEY) and str(r["fields"].get(NUM)) in nums]
+
     def by_sid(self, sid):
         return next(r for r in self.rows.values() if r["fields"].get(KEY) == sid)
 
@@ -153,11 +159,13 @@ check("canceled SR reusing a number never touches the live row",
       at.by_sid(CEAD)["fields"][F_STATUS] == "Booked"
       and at.by_sid(CEAD)["fields"][F_LINE_ITEMS] != "1 x 14-03-00-77 - Credenza - Right / Woodgrain")
 
-# A row with the same Shipment Number but no key is never matched.
+# A row with the same Shipment Number but no key is adopted (keyed in place), not
+# duplicated: rows made by hand or by an old repair service have no SR ID (#99546668).
 at = FakeAT([{NUM: "#BE63027606419", F_STATUS: "Booked"}])
 run([BY_SID[CEAD]], at)
-check("unkeyed row with the same Shipment Number is not matched (new keyed row created)",
-      len(at.rows) == 2 and at.rows["rec001"]["fields"].get(KEY) is None)
+check("unkeyed row with the same Shipment Number is adopted (no duplicate row)",
+      len(at.rows) == 1 and at.rows["rec001"]["fields"].get(KEY) == CEAD
+      and at.rows["rec001"]["fields"].get(F_STATUS) == "Booked")
 
 # =========================================================================== 2. orphans
 print("-- orphan detection (fixture: line-7/line-8 have no live SR)")
@@ -333,6 +341,47 @@ check("dry run writes nothing", not at.rows and not at.upserts and not at.update
 check("dry run plans 5 creates", sum(a["action"] == "create" for a in rep["actions"]) == 5)
 check("dry run plans the sweep for both canceled SRs",
       {a["sid"] for a in rep["actions"] if a["phase"] == "sweep"} >= {D80E, C357})
+
+# =========================================================================== 7b. adopt unkeyed rows
+print("-- rows without a shipping request ID are adopted, never duplicated (#99546668)")
+L1 = sr("L1", "sentToFulfillment", ["p-1"], "2026-12-10T20:15:00Z", num="#99546668")
+L2 = sr("L2", "sentToFulfillment", ["p-2"], "2026-12-10T20:15:00Z", num="#99546668.2")
+at = FakeAT([{NUM: "#99546668", F_STATUS: "Out of Stock", F_SHIP_NOTES: "ops note"},
+             {NUM: "#99546668.2", F_STATUS: "Out of Stock"}])
+rep = run([L1, L2], at)
+check("no new rows: both unkeyed rows adopted", len(at.rows) == 2)
+check("adopted rows now carry the SR ID",
+      at.rows["rec001"]["fields"].get(KEY) == "L1" and at.rows["rec002"]["fields"].get(KEY) == "L2")
+check("adopted row keeps its ops fields", at.rows["rec001"]["fields"].get(F_SHIP_NOTES) == "ops note")
+check("actions say adopt", sorted(a["action"] for a in rep["actions"] if a["phase"] == "sr")
+      == ["adopt", "adopt"])
+check("adoption never goes through the keyed upsert", not at.upserts)
+rep = run([L1, L2], at)
+check("re-run after adoption plans no writes",
+      all(a["action"] == "none" for a in rep["actions"]))
+
+# Reused number: the live SR takes the unkeyed row, the canceled one gets its own row.
+C_OLD = sr("C1", "canceledRestock", ["p-1"], "2026-12-01T00:00:00Z", num="#R1",
+           canceled="2026-12-02T00:00:00Z")
+C_NEW = sr("C2", "sentToFulfillment", ["p-1"], "2026-12-02T00:05:00Z", num="#R1")
+at = FakeAT([{NUM: "#R1", F_STATUS: "Processing"}])
+rep = run([C_OLD, C_NEW], at)
+check("reused number: live SR adopts the unkeyed row", at.rows["rec001"]["fields"].get(KEY) == "C2")
+check("reused number: canceled SR gets a new row", len(at.rows) == 2 and at.by_sid("C1"))
+
+# Two unkeyed rows for one SR: oldest adopted, the other reported, nothing deleted.
+at = FakeAT([{NUM: "#99546668"}, {NUM: "#99546668"}])
+rep = run([L1], at)
+check("extra unkeyed row is reported, not adopted or deleted",
+      rep.get("unkeyed_left") == ["rec002"] and len(at.rows) == 2
+      and at.rows["rec001"]["fields"].get(KEY) == "L1")
+
+# Dry run shows the adoption and writes nothing.
+at = FakeAT([{NUM: "#99546668"}])
+rep = run([L1], at, dry_run=True)
+check("dry run plans the adoption and writes nothing",
+      [a["action"] for a in rep["actions"]] == ["adopt"] and not at.updates
+      and not at.rows["rec001"]["fields"].get(KEY))
 
 # =========================================================================== 8. main wiring
 print("-- main.sync_shipments: tag gates the order, every SR on it is synced")

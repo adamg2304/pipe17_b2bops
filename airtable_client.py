@@ -96,6 +96,20 @@ def find_records_by_values(table, field_name, field_id, values, chunk=40):
     return found, dupes
 
 
+def find_unkeyed_rows(table, number_name, key_name, numbers, chunk=40):
+    """Records whose `number_name` field equals one of `numbers` and whose `key_name` field
+    is blank, oldest first. Used to adopt Shipments rows that were made without a shipping
+    request ID (by hand, or by an older repair service) instead of creating duplicates."""
+    vals = sorted({str(v) for v in numbers if v})
+    out = []
+    for i in range(0, len(vals), chunk):
+        part = vals[i:i + chunk]
+        formula = "AND(OR(%s),{%s}=BLANK())" % (
+            ",".join("{%s}=%s" % (number_name, _formula_str(v)) for v in part), key_name)
+        out.extend(list_records(table, formula))
+    return sorted(out, key=lambda r: r.get("createdTime") or "")
+
+
 def update_records(table, updates, typecast=True):
     """PATCH many records, 10 per request. `updates` is [(record_id, fields)]. Paced under
     Airtable's 5 requests/second per base; a 429 waits 30 s (Airtable's penalty) and

@@ -1,9 +1,11 @@
 """Pipe17 shipping requests -> Airtable Shipments, keyed on the shipping request ID.
 
-Key: Pipe17 `shipmentId` ("Pipe17 Shipping Request ID" in Airtable) is the only upsert
-key. `extShipmentId` ("Shipment Number") is written for display and never used to find a
-row: Pipe17 reuses it when a backorder SR is canceled and re-routed (#BE63027606419 has
-two SRs on each of "#BE63027606419" and "#BE63027606419.2").
+Key: Pipe17 `shipmentId` ("Pipe17 Shipping Request ID" in Airtable) is the upsert key.
+`extShipmentId` ("Shipment Number") is not unique: Pipe17 reuses it when a backorder SR is
+canceled and re-routed (#BE63027606419 has two SRs on each of "#BE63027606419" and
+"#BE63027606419.2"). It is used for one thing only: an SR with no keyed row adopts a row
+that has its Shipment Number and NO SR ID (made by hand, or by an old repair service),
+so those rows are keyed in place instead of duplicated (see plan_adoptions).
 
 Unit of work: one ORDER. Every run pulls the SRs updated in the window, and for each
 order they belong to fetches ALL of that order's SRs (any channel, any tag) and:
@@ -32,7 +34,7 @@ from config import (
     F_REPLACED_BY, F_REPLACES, F_ORPHANED, REPLACED_BY_NAME, ORPHANED_NAME,
     REPLACEMENT_COPY_FIELDS, BACKORDER_LOCATION_IDS, BACKORDER_INTEGRATION_IDS,
     BACKORDER_NAME_HINT, ORPHAN_GRACE_MINUTES, SWEEP_RECHECK_DAYS,
-    RECOVERY_DONE_STATUSES, STATUS_FIELD_NAME, FIELD_LABELS,
+    RECOVERY_DONE_STATUSES, STATUS_FIELD_NAME, FIELD_LABELS, SHIPMENT_NUMBER_NAME,
 )
 import shipment_gate
 from transform import shipment_to_airtable
@@ -152,6 +154,36 @@ def plan_sr_fields(sr, prior_fields, loc_names=None, order_row_id=None, canceled
     if changed:
         changed[F_SHIP_REQUEST_ID] = sid_of(sr)
     return changed
+
+
+def plan_adoptions(missing_srs, unkeyed_rows):
+    """Pair SRs that have no keyed row with rows that carry their Shipment Number but no
+    shipping request ID. Returns {sid: row}.
+
+    Such rows come from hand-made shipments and from the repair service before it keyed
+    on the SR ID (#99546668). Creating a fresh row next to them is how duplicates appear,
+    so the sync stamps the SR ID onto the existing row instead. Per Shipment Number the
+    live SRs come first, newest first (a reused number belongs to the SR that replaced the
+    canceled one), and the oldest unkeyed rows are taken first. Pairing is one to one; an
+    extra unkeyed row is left alone and reported."""
+    rows_by_num = defaultdict(list)
+    for r in unkeyed_rows:
+        num = (r.get("fields") or {}).get(F_SHIPMENT_NUMBER)
+        if num:
+            rows_by_num[str(num)].append(r)
+    srs_by_num = defaultdict(list)
+    for sr in missing_srs:
+        if sr.get("extShipmentId"):
+            srs_by_num[str(sr["extShipmentId"])].append(sr)
+    out = {}
+    for num, srs in srs_by_num.items():
+        cands = sorted(rows_by_num.get(num, []), key=lambda r: r.get("createdTime") or "")
+        srs = sorted(srs, key=lambda s: s.get("createdAt") or s.get("updatedAt") or "",
+                     reverse=True)
+        srs = sorted(srs, key=is_canceled)          # stable: live first, newest first
+        for sr, row in zip(srs, cands):
+            out[sid_of(sr)] = row
+    return out
 
 
 # --------------------------------------------------------------------------- sweep
@@ -299,6 +331,34 @@ def sync_order(ext_order_id, *, p17, at, loc_names=None, order_row_id=None, dry_
         report["dupes"] = dupes
         log.warning("Order %s: duplicate Airtable rows for shipping request(s) %s; using the "
                     "oldest row for each", ext_order_id, dupes)
+    # SRs with no keyed row: adopt a row that has their Shipment Number but no SR ID
+    # (hand-made, or written by an old repair service) instead of creating a duplicate.
+    adopted = {}
+    missing = [sr for sid, sr in srs_by_sid.items() if sid not in prior]
+    if missing and hasattr(at, "find_unkeyed_rows"):
+        unkeyed = []
+        try:
+            unkeyed = at.find_unkeyed_rows(
+                SHIPMENTS_TABLE, SHIPMENT_NUMBER_NAME, SHIP_REQUEST_ID_NAME,
+                [sr.get("extShipmentId") for sr in missing])
+            adopted = plan_adoptions(missing, unkeyed)
+        except Exception:
+            log.exception("Order %s: lookup of rows without a shipping request ID failed; "
+                          "missing SRs will get new rows", ext_order_id)
+            adopted = {}
+        taken = {r["id"] for r in adopted.values()}
+        left = [r["id"] for r in unkeyed if r["id"] not in taken]
+        if adopted:
+            log.info("Order %s: adopting %d row(s) without a shipping request ID: %s",
+                     ext_order_id, len(adopted),
+                     {sid: r["id"] for sid, r in adopted.items()})
+        if left:
+            report["unkeyed_left"] = left
+            log.warning("Order %s: row(s) %s have no shipping request ID and match no "
+                        "unmatched SR (likely duplicates; review and delete by hand)",
+                        ext_order_id, left)
+        prior = dict(prior, **adopted)
+    report["adopted"] = {sid: r["id"] for sid, r in adopted.items()}
     rows = {sid: {"id": r["id"], "fields": dict(r.get("fields") or {})} for sid, r in prior.items()}
     prior_line_items = {sid: (r.get("fields") or {}).get(F_LINE_ITEMS)
                         for sid, r in prior.items()}
@@ -324,12 +384,29 @@ def sync_order(ext_order_id, *, p17, at, loc_names=None, order_row_id=None, dry_
             cstatus = SHIP_STATUS_REPLACED if plan[sid]["replaced_by"] else SHIP_STATUS_CANCELLED
         fields = plan_sr_fields(sr, rows[sid]["fields"] if sid in rows else None,
                                 loc_names, order_row_id, canceled_status=cstatus)
-        action = "create" if sid not in rows else ("update" if fields else "none")
+        if sid in adopted:
+            fields[F_SHIP_REQUEST_ID] = sid
+            action = "adopt"
+        else:
+            action = "create" if sid not in rows else ("update" if fields else "none")
         report["actions"].append({"phase": "sr", "sid": sid, "number": sr.get("extShipmentId"),
                                   "status": sr.get("status"), "action": action,
                                   "fields": _readable(fields)})
         if fields:
             writes.append(fields)
+    # An adopted row has no SR ID yet, so an upsert keyed on it would create a new row:
+    # those rows are patched by record id instead.
+    adopt_writes = [(rows[f[F_SHIP_REQUEST_ID]]["id"], f) for f in writes
+                    if f[F_SHIP_REQUEST_ID] in adopted]
+    writes = [f for f in writes if f[F_SHIP_REQUEST_ID] not in adopted]
+    if adopt_writes and not dry_run:
+        for rec in at.update_records(SHIPMENTS_TABLE, adopt_writes):
+            sid = (rec.get("fields") or {}).get(F_SHIP_REQUEST_ID)
+            if sid:
+                rows[sid] = {"id": rec["id"], "fields": dict(rec.get("fields") or {})}
+    elif adopt_writes:
+        for rid, fields in adopt_writes:
+            rows[fields[F_SHIP_REQUEST_ID]]["fields"].update(fields)
     if writes and not dry_run:
         _, _, records = at.upsert(SHIPMENTS_TABLE, writes, [F_SHIP_REQUEST_ID])
         for rec in records:
